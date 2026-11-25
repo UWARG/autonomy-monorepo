@@ -214,7 +214,32 @@ def test_partition_keeps_long_pass_intact() -> None:
         for index, length in enumerate([1.0, 1.0, 1.0, 10.0])
     ]
 
-    assert _partition_passes(passes, 2) == [
+    assert _partition_passes(passes, 2, 0.0) == [
         [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)],
         [(3.0, 0.0)],
+    ]
+
+
+def test_partition_counts_connecting_legs() -> None:
+    points = [(0.0, 0.0), (100.0, 0.0), (100.0, 1.0), (100.0, 2.0)]
+    passes = [CapturePass([point], 10.0) for point in points]
+
+    assert _partition_passes(passes, 2, 0.0) == [points[:1], points[1:]]
+
+
+@pytest.mark.parametrize(
+    ("turn_penalty_m", "first_group_size"), [(0.0, 3), (10.0, 2)]
+)
+def test_partition_counts_turn_penalty(
+    turn_penalty_m: float, first_group_size: int
+) -> None:
+    passes = [
+        CapturePass([(0.0, 0.0)], length) for length in [10.0, 10.0, 10.0, 25.0]
+    ]
+
+    groups = _partition_passes(passes, 2, turn_penalty_m)
+
+    assert [len(group) for group in groups] == [
+        first_group_size,
+        4 - first_group_size,
     ]

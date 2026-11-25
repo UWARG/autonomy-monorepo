@@ -12,7 +12,7 @@ from utils.src.types import Coordinate
 
 from .models import DroneSpec, ScanRequest
 from .pathing import _plan_sweep, plan_orthomosaic_path
-from .sweep import CapturePass
+from .sweep import CapturePass, default_turn_penalty_m
 
 
 def plan_swarm_orthomosaic(
@@ -58,7 +58,12 @@ def plan_swarm_orthomosaic(
         passes = [
             sweep_pass for cell in survey.cells for sweep_pass in cell.capture_passes
         ]
-        segments = _partition_passes(passes, len(drones))
+        turn_penalty_m = (
+            request.turn_penalty_m
+            if request.turn_penalty_m is not None
+            else default_turn_penalty_m(survey.params.line_spacing_m)
+        )
+        segments = _partition_passes(passes, len(drones), turn_penalty_m)
         starts = {
             drone.drone_id: rotate_point(
                 coordinate_to_enu(survey.anchor, drone.start),
@@ -90,32 +95,42 @@ def _is_valid_coordinate(coordinate: Coordinate) -> bool:
 
 
 def _partition_passes(
-    passes: list[CapturePass], drone_count: int
+    passes: list[CapturePass], drone_count: int, turn_penalty_m: float
 ) -> list[list[tuple[float, float]]]:
-    """Balance straight-line distance across nonempty groups of whole passes."""
+    """Balance route cost across nonempty groups of whole passes.
+
+    A group's cost is its pass lengths plus, between consecutive passes, the
+    connecting leg and one turn penalty.
+    """
 
     if len(passes) <= drone_count:
         return [sweep_pass.capture_waypoints for sweep_pass in passes]
 
     lengths = [sweep_pass.straight_length_m for sweep_pass in passes]
+    joins = [0.0] + [
+        _join_cost(previous, current, turn_penalty_m)
+        for previous, current in zip(passes, passes[1:])
+    ]
     lower = max(lengths)
-    upper = sum(lengths)
+    upper = sum(lengths) + sum(joins)
     # A capacity is feasible if filling each group before opening the next fits.
     while upper - lower > 1e-9 * max(1.0, upper):
         capacity = (lower + upper) / 2.0
-        if _groups_needed(lengths, capacity) <= drone_count:
+        if _groups_needed(lengths, joins, capacity) <= drone_count:
             upper = capacity
         else:
             lower = capacity
 
     cuts = [0]
-    distance = 0.0
-    for index, length in enumerate(lengths):
+    cost = lengths[0]
+    for index in range(1, len(passes)):
         reserve_last_passes = len(passes) - index == drone_count - len(cuts)
-        if index > cuts[-1] and (distance + length > upper or reserve_last_passes):
+        continued = cost + joins[index] + lengths[index]
+        if continued > upper or reserve_last_passes:
             cuts.append(index)
-            distance = 0.0
-        distance += length
+            cost = lengths[index]
+        else:
+            cost = continued
     cuts.append(len(passes))
     return [
         [
@@ -127,14 +142,29 @@ def _partition_passes(
     ]
 
 
-def _groups_needed(lengths: list[float], capacity: float) -> int:
+def _join_cost(
+    previous: CapturePass, current: CapturePass, turn_penalty_m: float
+) -> float:
+    """Return the connecting leg plus one turn penalty between two passes."""
+
+    if not previous.capture_waypoints or not current.capture_waypoints:
+        return turn_penalty_m
+    return (
+        math.dist(previous.capture_waypoints[-1], current.capture_waypoints[0])
+        + turn_penalty_m
+    )
+
+
+def _groups_needed(lengths: list[float], joins: list[float], capacity: float) -> int:
     groups = 1
-    distance = 0.0
-    for length in lengths:
-        if distance + length > capacity:
+    cost = lengths[0]
+    for index in range(1, len(lengths)):
+        continued = cost + joins[index] + lengths[index]
+        if continued > capacity:
             groups += 1
-            distance = 0.0
-        distance += length
+            cost = lengths[index]
+        else:
+            cost = continued
     return groups
 
 
