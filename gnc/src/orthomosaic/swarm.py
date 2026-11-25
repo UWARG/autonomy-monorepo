@@ -22,6 +22,8 @@ def plan_swarm_orthomosaic(
 
     `request` supplies the survey boundary and camera settings. The `drones`
     list supplies the fleet size, unique non-blank IDs, and optional starts.
+    With one drone, `request.start` is used when that drone has no start. With
+    several drones, `request.start` is ignored and only per-drone starts are used.
 
     Return: `(True, setpoints_by_id)` with ordered GPS photo setpoints at the
     derived survey altitude in metres, or `(False, None)` on invalid input or
@@ -42,11 +44,14 @@ def plan_swarm_orthomosaic(
         return False, None
     if any(not _is_valid_coordinate(point) for point in request.boundary):
         return False, None
+    if request.start is not None and not _is_valid_coordinate(request.start):
+        return False, None
 
     try:
         if len(drones) == 1:
             drone = drones[0]
-            plan = plan_orthomosaic_path(replace(request, start=drone.start))
+            start = drone.start if drone.start is not None else request.start
+            plan = plan_orthomosaic_path(replace(request, start=start))
             return True, {drone.drone_id: plan.capture_waypoints}
 
         survey = _plan_sweep(replace(request, start=None))

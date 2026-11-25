@@ -83,6 +83,50 @@ def test_one_drone_matches_the_existing_planner() -> None:
     )
 
 
+def test_one_drone_falls_back_to_request_start() -> None:
+    request = scan_request(CONCAVE)
+    request = replace(request, start=request.boundary[-1])
+    expected = plan_orthomosaic_path(request).capture_waypoints
+
+    assert plan_swarm_orthomosaic(request, [DroneSpec("solo")]) == (
+        True,
+        {"solo": expected},
+    )
+
+
+def test_drone_start_overrides_request_start() -> None:
+    request = scan_request(CONCAVE)
+    drone_start = request.boundary[-1]
+    request = replace(request, start=request.boundary[1])
+    expected = plan_orthomosaic_path(
+        replace(request, start=drone_start)
+    ).capture_waypoints
+
+    assert plan_swarm_orthomosaic(request, [DroneSpec("solo", drone_start)]) == (
+        True,
+        {"solo": expected},
+    )
+
+
+def test_multiple_drones_ignore_request_start() -> None:
+    request = scan_request(RECTANGLE)
+    drones = [DroneSpec("alpha"), DroneSpec("bravo")]
+
+    assert plan_swarm_orthomosaic(
+        replace(request, start=request.boundary[2]), drones
+    ) == plan_swarm_orthomosaic(request, drones)
+
+
+@pytest.mark.parametrize("drone_count", [1, 2])
+def test_invalid_request_start_fails(drone_count: int) -> None:
+    request = replace(
+        scan_request(RECTANGLE), start=Coordinate(float("nan"), -80.5, 0.0)
+    )
+    drones = [DroneSpec(name) for name in ["alpha", "bravo"][:drone_count]]
+
+    assert plan_swarm_orthomosaic(request, drones) == (False, None)
+
+
 def test_extra_drones_get_empty_routes() -> None:
     request = scan_request([(0.0, 0.0), (5.0, 0.0), (5.0, 5.0), (0.0, 5.0)])
     expected = plan_orthomosaic_path(request).capture_waypoints
