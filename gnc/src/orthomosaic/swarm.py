@@ -35,11 +35,13 @@ def plan_swarm_orthomosaic(
         or any(not name.strip() for name in drone_ids)
     ):
         return False, None
-    for drone in drones:
-        if drone.start is not None and not (
-            -90.0 <= drone.start.lat <= 90.0 and -180.0 <= drone.start.lon <= 180.0
-        ):
-            return False, None
+    if any(
+        drone.start is not None and not _is_valid_coordinate(drone.start)
+        for drone in drones
+    ):
+        return False, None
+    if any(not _is_valid_coordinate(point) for point in request.boundary):
+        return False, None
 
     try:
         if len(drones) == 1:
@@ -69,6 +71,17 @@ def plan_swarm_orthomosaic(
         }
     except (ShapelyError, ValueError, OverflowError):
         return False, None
+
+
+def _is_valid_coordinate(coordinate: Coordinate) -> bool:
+    """Return whether a coordinate has a finite in-range latitude and longitude."""
+
+    return (
+        math.isfinite(coordinate.lat)
+        and math.isfinite(coordinate.lon)
+        and -90.0 <= coordinate.lat <= 90.0
+        and -180.0 <= coordinate.lon <= 180.0
+    )
 
 
 def _partition_passes(

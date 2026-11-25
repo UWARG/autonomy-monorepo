@@ -140,6 +140,30 @@ def test_invalid_survey_fails() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("lat", "lon"),
+    [
+        (float("nan"), -80.5),
+        (43.5, float("nan")),
+        (float("inf"), -80.5),
+        (43.5, float("-inf")),
+        (91.0, -80.5),
+        (43.5, -181.0),
+    ],
+)
+@pytest.mark.parametrize("drone_count", [1, 2])
+def test_invalid_boundary_coordinates_fail(
+    lat: float, lon: float, drone_count: int
+) -> None:
+    request = scan_request(RECTANGLE)
+    request = replace(
+        request, boundary=[Coordinate(lat, lon, 0.0), *request.boundary[1:]]
+    )
+    drones = [DroneSpec(name) for name in ["alpha", "bravo"][:drone_count]]
+
+    assert plan_swarm_orthomosaic(request, drones) == (False, None)
+
+
 def test_partition_keeps_long_pass_intact() -> None:
     passes = [
         CapturePass([(float(index), 0.0)], length)
