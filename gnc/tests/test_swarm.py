@@ -1,5 +1,7 @@
+import random
 from collections import Counter
 from dataclasses import replace
+from itertools import permutations
 
 import pytest
 
@@ -10,7 +12,11 @@ from orthomosaic import (
     plan_orthomosaic_path,
     plan_swarm_orthomosaic,
 )
-from orthomosaic.swarm import _partition_passes
+from orthomosaic.swarm import (
+    _assign_segments,
+    _min_cost_assignment,
+    _partition_passes,
+)
 from orthomosaic.sweep import CapturePass
 from utils.src.coordinates import enu_to_coordinate
 from utils.src.types import Coordinate
@@ -243,3 +249,54 @@ def test_partition_counts_turn_penalty(
         first_group_size,
         4 - first_group_size,
     ]
+
+
+def test_assignment_beats_greedy_nearest_choice() -> None:
+    starts = {"alpha": (0.0, 0.0), "bravo": (10.0, 0.0)}
+    near, far = [(6.0, 0.0)], [(20.0, 0.0)]
+
+    assert _assign_segments(["alpha", "bravo"], starts, [near, far]) == {
+        "alpha": near,
+        "bravo": far,
+    }
+
+
+def test_assignment_leaves_farthest_known_drone_idle() -> None:
+    starts = {"alpha": (0.0, 0.0), "bravo": (50.0, 0.0), "charlie": (9.0, 0.0)}
+    segments = [[(1.0, 0.0)], [(10.0, 0.0)]]
+
+    assert _assign_segments(["alpha", "bravo", "charlie"], starts, segments) == {
+        "alpha": segments[0],
+        "bravo": [],
+        "charlie": segments[1],
+    }
+
+
+def _brute_force_cost(costs: list[list[float]]) -> float:
+    rows, cols = len(costs), len(costs[0])
+    if rows <= cols:
+        return min(
+            sum(costs[row][col] for row, col in enumerate(order))
+            for order in permutations(range(cols), rows)
+        )
+    return min(
+        sum(costs[row][col] for col, row in enumerate(order))
+        for order in permutations(range(rows), cols)
+    )
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_min_cost_assignment_matches_brute_force(seed: int) -> None:
+    rng = random.Random(seed)
+    rows, cols = rng.randint(1, 5), rng.randint(1, 5)
+    costs = [[rng.uniform(0.0, 100.0) for _ in range(cols)] for _ in range(rows)]
+
+    matches = _min_cost_assignment(costs)
+
+    assert len(matches) == min(rows, cols)
+    assert len({row for row, _ in matches}) == len({col for _, col in matches}) == len(
+        matches
+    )
+    assert sum(costs[row][col] for row, col in matches) == pytest.approx(
+        _brute_force_cost(costs)
+    )

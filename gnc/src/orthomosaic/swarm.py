@@ -173,30 +173,34 @@ def _assign_segments(
     starts: dict[str, tuple[float, float]],
     segments: list[list[tuple[float, float]]],
 ) -> dict[str, list[tuple[float, float]]]:
+    """Give drones with known starts the segments that minimise total entry distance.
+
+    Each segment may be entered from either end. Remaining segments go to the
+    other drones in ID order.
+    """
+
     assignments: dict[str, list[tuple[float, float]]] = {
         drone_id: [] for drone_id in drone_ids
     }
-    candidates: list[tuple[float, str, int, bool]] = []
-    for drone_id, start in starts.items():
-        for index, segment in enumerate(segments):
-            entry_distance = math.dist(start, segment[0])
-            exit_distance = math.dist(start, segment[-1])
-            candidates.append(
-                (
-                    min(entry_distance, exit_distance),
-                    drone_id,
-                    index,
-                    exit_distance < entry_distance,
-                )
+    known = [drone_id for drone_id in drone_ids if drone_id in starts]
+    costs = [
+        [
+            min(
+                math.dist(starts[drone_id], segment[0]),
+                math.dist(starts[drone_id], segment[-1]),
             )
+            for segment in segments
+        ]
+        for drone_id in known
+    ]
 
     used: set[int] = set()
-    for _, drone_id, index, reverse in sorted(candidates):
-        if not assignments[drone_id] and index not in used:
-            assignments[drone_id] = (
-                segments[index][::-1] if reverse else segments[index]
-            )
-            used.add(index)
+    for row, index in _min_cost_assignment(costs):
+        start = starts[known[row]]
+        segment = segments[index]
+        reverse = math.dist(start, segment[-1]) < math.dist(start, segment[0])
+        assignments[known[row]] = segment[::-1] if reverse else segment
+        used.add(index)
 
     remaining = (segment for index, segment in enumerate(segments) if index not in used)
     idle_drones = sorted(
@@ -205,3 +209,63 @@ def _assign_segments(
     for drone_id, segment in zip(idle_drones, remaining):
         assignments[drone_id] = segment
     return assignments
+
+
+def _min_cost_assignment(costs: list[list[float]]) -> list[tuple[int, int]]:
+    """Match rows to columns, one-to-one, with the minimum total cost.
+
+    Every row is matched when there are at least as many columns as rows,
+    otherwise every column is. Uses the Hungarian algorithm, O(rows^2 * columns).
+    """
+
+    if not costs or not costs[0]:
+        return []
+    if len(costs) > len(costs[0]):
+        transposed = [list(column) for column in zip(*costs)]
+        return sorted((row, col) for col, row in _min_cost_assignment(transposed))
+
+    rows, cols = len(costs), len(costs[0])
+    row_potential = [0.0] * (rows + 1)
+    col_potential = [0.0] * (cols + 1)
+    matched_row = [0] * (cols + 1)
+    previous_col = [0] * (cols + 1)
+    for row in range(1, rows + 1):
+        matched_row[0] = row
+        col = 0
+        slack = [math.inf] * (cols + 1)
+        visited = [False] * (cols + 1)
+        while matched_row[col] != 0:
+            visited[col] = True
+            current_row = matched_row[col]
+            delta = math.inf
+            next_col = 0
+            for candidate in range(1, cols + 1):
+                if visited[candidate]:
+                    continue
+                reduced = (
+                    costs[current_row - 1][candidate - 1]
+                    - row_potential[current_row]
+                    - col_potential[candidate]
+                )
+                if reduced < slack[candidate]:
+                    slack[candidate] = reduced
+                    previous_col[candidate] = col
+                if slack[candidate] < delta:
+                    delta = slack[candidate]
+                    next_col = candidate
+            for candidate in range(cols + 1):
+                if visited[candidate]:
+                    row_potential[matched_row[candidate]] += delta
+                    col_potential[candidate] -= delta
+                else:
+                    slack[candidate] -= delta
+            col = next_col
+        while col != 0:
+            prior = previous_col[col]
+            matched_row[col] = matched_row[prior]
+            col = prior
+    return sorted(
+        (matched_row[col] - 1, col - 1)
+        for col in range(1, cols + 1)
+        if matched_row[col] != 0
+    )
