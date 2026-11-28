@@ -52,10 +52,6 @@ def _no_rejections() -> list[Rejection]:
     return []
 
 
-def _photo_key(drone_id: str, image_id: str) -> str:
-    return f"{drone_id}/{image_id}"
-
-
 class SurveyExecutive:
     """
     Plans the survey, flies each drone's route in order, tracks coverage from
@@ -106,6 +102,8 @@ class SurveyExecutive:
         self._lock = threading.RLock()
         self._inbox_lock = threading.Lock()
         self._inbox: list[ImageMessage] = []
+        # Closed once the survey is final: nothing ticks after that.
+        self._inbox_closed = False
 
         self._state = SurveyState.PLANNING
         self._abort_reason: str | None = None
@@ -117,8 +115,8 @@ class SurveyExecutive:
         self._unnamed_photos = 0
         # Photo keys are "drone_id/image_id": image IDs are file names, and
         # two drones can use the same ones.
-        self._received_keys: set[str] = set()
-        self._rejected_keys: set[str] = set()
+        self._received_keys: set[tuple[str, str]] = set()
+        self._rejected_keys: set[tuple[str, str]] = set()
         self._gaps_remaining = 0
         self._gaps_unplanned = 0
         self._fully_covered = False
@@ -168,12 +166,10 @@ class SurveyExecutive:
         once the survey is final are dropped, since nothing ticks any more.
         """
 
-        # Read without the main lock so a long tick can't block the photo
-        # source; at worst one photo slips in as the survey ends.
-        if self._state.is_final:
-            return
+        # Only the inbox lock, so a long tick can't block the photo source.
         with self._inbox_lock:
-            self._inbox.append(message)
+            if not self._inbox_closed:
+                self._inbox.append(message)
 
     def tick(self) -> None:
         """
@@ -241,7 +237,7 @@ class SurveyExecutive:
                 percent_covered=100.0 * covered,
                 fully_covered=self._fully_covered,
                 # A photo sent twice under the same key counts once.
-                photos_received=len(self._received_keys),
+                photos_received=len(self._received_keys) + self._unnamed_photos,
                 # Only photos this survey received: the stitcher may hold others.
                 photos_rejected=len(self._rejected_keys & self._received_keys),
                 missions_done=len(completed),
@@ -259,6 +255,7 @@ class SurveyExecutive:
         logger.warning("survey %s aborted: %s", self._request.survey_id, reason)
         self._state = SurveyState.ABORTED
         self._abort_reason = reason
+        self._close_inbox()
 
     def _connected_drones(self) -> list[DroneState]:
         return [d for d in self._manager.get_all_drones().values() if d.connected]
@@ -267,6 +264,11 @@ class SurveyExecutive:
         self._dispatcher.load(routes)
         self._missions_total += sum(len(route) for route in routes.values())
         self._round_done_at = None
+
+    def _close_inbox(self) -> None:
+        with self._inbox_lock:
+            self._inbox_closed = True
+            self._inbox = []
 
     def _take_inbox(self) -> list[ImageMessage]:
         with self._inbox_lock:
@@ -280,12 +282,10 @@ class SurveyExecutive:
                 # A rejection can't be matched to it, so it counts as
                 # received but never as coverage.
                 self._unnamed_photos += 1
-                self._received_keys.add(
-                    _photo_key(message.drone_id, f"unnamed-{self._unnamed_photos}")
-                )
                 logger.info("photo from %s has no image_id", message.drone_id)
                 continue
-            key = _photo_key(message.drone_id, message.image_id)
+            # A tuple, not a joined string: "a/b" + "c" must differ from "a" + "b/c".
+            key = (message.drone_id, message.image_id)
             self._received_keys.add(key)
             if not message.has_valid_position():
                 # One bad GPS tag must not take down the survey.
@@ -313,7 +313,7 @@ class SurveyExecutive:
     def _take_rejections(self) -> None:
         assert self._coverage is not None
         for drone_id, image_id, _ in self._stitcher_rejections():
-            key = _photo_key(drone_id, image_id)
+            key = (drone_id, image_id)
             if key not in self._rejected_keys:
                 self._rejected_keys.add(key)
                 self._coverage.mark_rejected(key)
@@ -366,6 +366,7 @@ class SurveyExecutive:
 
     def _complete(self) -> None:
         self._state = SurveyState.COMPLETE
+        self._close_inbox()
         logger.info(
             "survey %s complete: %.1f%% covered, %d gaps left",
             self._request.survey_id,

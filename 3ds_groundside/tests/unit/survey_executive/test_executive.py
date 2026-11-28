@@ -411,6 +411,72 @@ def test_rejection_arriving_on_the_settle_deadline_tick_still_counts() -> None:
     assert progress.fully_covered
 
 
+def test_photos_arriving_on_the_settle_deadline_tick_still_count() -> None:
+    harness = Harness()
+    drop_first_photos(harness, 4)  # held back, so round 0 has a gap so far
+    harness.executive.start()
+    harness.run_until(
+        lambda: (progress := harness.executive.progress()).missions_done
+        == progress.missions_total
+    )
+    deadline = harness.fleet.clock() + SETTLE_S
+    read_drones = harness.fleet.get_all_drones
+
+    def photos_arrive_during_the_poll() -> dict[str, DroneState]:
+        # The late photos land while the deadline tick polls the fleet,
+        # after the tick has already taken the inbox once.
+        if harness.fleet.clock() >= deadline:
+            while harness.held:
+                harness.executive.on_photo(harness.held.pop())
+        return read_drones()
+
+    harness.fleet.get_all_drones = photos_arrive_during_the_poll  # type: ignore[method-assign]
+    harness.run()
+
+    progress = harness.executive.progress()
+    assert progress.round_index == 0  # no reshoot: the gap was filled in time
+    assert progress.fully_covered
+
+
+def test_photos_queued_when_the_survey_ends_are_released() -> None:
+    harness = Harness()
+    harness.executive.start()
+    target = Coordinate(RECTANGLE[0].lat, RECTANGLE[0].lon, 30.0)
+    for index in range(3):
+        harness.executive.on_photo(photo_at("drone-01", f"p{index}", target, 0.0))
+
+    harness.executive.abort()
+    harness.executive.on_photo(photo_at("drone-01", "late", target, 0.0))
+
+    assert harness.executive._inbox == []
+
+
+def test_unnamed_photo_and_a_photo_named_like_it_both_count() -> None:
+    harness = Harness()
+    harness.executive.start()
+    target = Coordinate(RECTANGLE[0].lat, RECTANGLE[0].lon, 30.0)
+
+    harness.executive.on_photo(photo_at("drone-01", "", target, 0.0))
+    harness.executive.on_photo(photo_at("drone-01", "unnamed-1", target, 0.0))
+    harness.executive.tick()
+
+    assert harness.executive.progress().photos_received == 2
+
+
+def test_photo_keys_with_slashes_do_not_collide() -> None:
+    harness = Harness()
+    harness.executive.start()
+    target = Coordinate(RECTANGLE[0].lat, RECTANGLE[0].lon, 30.0)
+    # Joined with "/", both would be "wing/a/photo".
+    harness.executive.on_photo(photo_at("wing/a", "photo", target, 0.0))
+    harness.rejected.append(("wing", "a/photo", "blurry"))
+    harness.executive.tick()
+
+    progress = harness.executive.progress()
+    assert progress.photos_rejected == 0
+    assert progress.percent_covered > 0.0
+
+
 def test_photo_with_a_null_attitude_is_skipped_not_fatal() -> None:
     harness = Harness()
     harness.executive.start()

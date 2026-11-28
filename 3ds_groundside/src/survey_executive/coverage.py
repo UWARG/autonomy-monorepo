@@ -4,6 +4,8 @@ Live map of which part of the survey area good photos actually cover.
 
 from __future__ import annotations
 
+from collections.abc import Hashable
+
 from gnc.src.orthomosaic import validate_polygon
 from shapely.geometry import JOIN_STYLE, Polygon
 from shapely.geometry.base import BaseGeometry
@@ -29,11 +31,12 @@ class CoverageMap:
     def __init__(self, boundary_enu: Polygon) -> None:
         validate_polygon(boundary_enu)
         self._boundary = boundary_enu
-        self._footprints: dict[str, Polygon] = {}
-        self._rejected: set[str] = set()
+        # Keyed by any photo ID, e.g. the executive's (drone_id, image_id).
+        self._footprints: dict[Hashable, Polygon] = {}
+        self._rejected: set[Hashable] = set()
         self._covered: BaseGeometry | None = None  # cache, cleared on change
 
-    def add_photo(self, image_id: str, footprint: Polygon) -> None:
+    def add_photo(self, image_id: Hashable, footprint: Polygon) -> None:
         """
         Records a photo. A repeated ``image_id`` replaces the earlier one.
         """
@@ -43,7 +46,7 @@ class CoverageMap:
         self._footprints[image_id] = footprint
         self._covered = None
 
-    def mark_rejected(self, image_id: str) -> None:
+    def mark_rejected(self, image_id: Hashable) -> None:
         """
         Excludes a photo from coverage, whether or not it has arrived yet.
         """

@@ -375,13 +375,16 @@ class FleetHarness:
     def _photograph(self, state: DroneState) -> None:
         photo = photo_from_state(state)
         keep = self.keep_photo(photo)
-        # Deliver first, so a photo in ``photos`` has already reached the sink.
-        if keep:
-            self.photo_sink(photo)
-        with self._photos_lock:
-            self._photos.append(photo)
-            if not keep:
-                self._held.append(photo)
+        # Deliver first, so a photo in ``photos`` has already reached the
+        # sink, but record it even if the sink raises.
+        try:
+            if keep:
+                self.photo_sink(photo)
+        finally:
+            with self._photos_lock:
+                self._photos.append(photo)
+                if not keep:
+                    self._held.append(photo)
 
     def _call(self, coroutine: Coroutine[Any, Any, T]) -> T:
         return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result(
