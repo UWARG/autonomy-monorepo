@@ -33,10 +33,12 @@ class ScanRequest:
 
 @dataclass(frozen=True)
 class DroneSpec:
-    """A unique drone ID and its optional GPS starting position."""
+    """A drone and its optional round-trip distance budget before reserve."""
 
     drone_id: str
     start: Coordinate | None = None
+    max_distance: float | None = None # max travel distance in metres
+    reserve: float = 0.0 # fraction of max_distance to reserve
 
 
 @dataclass(frozen=True)

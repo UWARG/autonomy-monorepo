@@ -42,6 +42,8 @@ class CapturePass:
 
     capture_waypoints: list[tuple[float, float]]
     straight_length_m: float
+    start: tuple[float, float]
+    end: tuple[float, float]
 
 
 @dataclass(frozen=True)
@@ -89,7 +91,10 @@ def sweep_cell(cell: Cell, params: SweepParams) -> SweepResult:
         path_waypoints=[(y, x) for x, y in result.path_waypoints],
         capture_passes=tuple(
             CapturePass(
-                [(y, x) for x, y in sweep_pass.capture_waypoints], sweep_pass.straight_length_m
+                [(y, x) for x, y in sweep_pass.capture_waypoints],
+                sweep_pass.straight_length_m,
+                sweep_pass.start[::-1],
+                sweep_pass.end[::-1],
             )
             for sweep_pass in result.capture_passes
         ),
@@ -152,7 +157,7 @@ def _sweep_aligned(
         previous = capture_waypoints[-1:]
         unique_captures = _dedupe(previous + pass_captures)[len(previous):]
         if unique_captures:
-            capture_passes.append(CapturePass(unique_captures, right - left))
+            capture_passes.append(CapturePass(unique_captures, right - left, start, end))
             capture_waypoints.extend(unique_captures)
 
     path_waypoints = _dedupe(path_waypoints)

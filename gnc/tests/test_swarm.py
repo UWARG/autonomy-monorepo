@@ -2,7 +2,6 @@ from collections import Counter
 from dataclasses import replace
 
 import pytest
-
 from orthomosaic import (
     CameraSpec,
     DroneSpec,
@@ -10,8 +9,9 @@ from orthomosaic import (
     plan_orthomosaic_path,
     plan_swarm_orthomosaic,
 )
-from orthomosaic.swarm import _partition_passes
+from orthomosaic.swarm import _fit_budgets, _partition_passes
 from orthomosaic.sweep import CapturePass
+
 from utils.src.coordinates import enu_to_coordinate
 from utils.src.types import Coordinate
 
@@ -142,11 +142,75 @@ def test_invalid_survey_fails() -> None:
 
 def test_partition_keeps_long_pass_intact() -> None:
     passes = [
-        CapturePass([(float(index), 0.0)], length)
-        for index, length in enumerate([1.0, 1.0, 1.0, 10.0])
+        CapturePass([(0.0, 0.0)], length, (0.0, 0.0), (length, 0.0))
+        for length in [1.0, 1.0, 1.0, 10.0]
     ]
 
-    assert _partition_passes(passes, 2) == [
-        [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)],
-        [(3.0, 0.0)],
+    assert _partition_passes(passes, 2) == [(0, 3), (3, 4)]
+
+
+@pytest.mark.parametrize("budget", [0, -1, float("inf"), float("nan")])
+def test_invalid_budget(budget: float) -> None:
+    drone = DroneSpec("solo", ANCHOR, budget)
+    assert plan_swarm_orthomosaic(scan_request(RECTANGLE), [drone]) == (False, None)
+
+
+@pytest.mark.parametrize("reserve", [-0.1, 1, float("nan")])
+def test_invalid_reserve(reserve: float) -> None:
+    drone = DroneSpec("solo", ANCHOR, 1000, reserve)
+    assert plan_swarm_orthomosaic(scan_request(RECTANGLE), [drone]) == (False, None)
+
+
+def test_budget_requires_start() -> None:
+    drone = DroneSpec("solo", max_distance=1000)
+    assert plan_swarm_orthomosaic(scan_request(RECTANGLE), [drone]) == (False, None)
+
+
+def test_round_trip_includes_pass_ends_connections_and_penalty() -> None:
+    passes = [
+        CapturePass([(5, 0)], 10, (0, 0), (10, 0)),
+        CapturePass([(5, 4)], 10, (10, 4), (0, 4)),
     ]
+    starts = {"solo": (-3, 0)}
+    assignment = {"solo": (0, 2, True)}
+    # 3 outbound + 10 + (4 connector + 7 turn) + 10 + 5 home.
+    assert (
+        _fit_budgets(passes, assignment, starts, {"solo": 39}, 7, {"solo"})
+        == assignment
+    )
+    assert (
+        _fit_budgets(passes, assignment, starts, {"solo": 38.99}, 7, {"solo"}) is None
+    )
+
+
+def test_one_pass_budget_after_reserve_and_idle_drone_reassignment() -> None:
+    request = scan_request([(0, 0), (5, 0), (5, 5), (0, 5)])
+    start = enu_to_coordinate(ANCHOR, -100, 0)
+    drone = DroneSpec("alpha", start, 300)
+    expected = plan_orthomosaic_path(replace(request, start=start)).capture_waypoints
+    assert plan_swarm_orthomosaic(request, [drone]) == (True, {"alpha": expected})
+    assert plan_orthomosaic_path(request, drone).capture_waypoints == expected
+    drone = replace(drone, reserve=0.5)
+    with pytest.raises(ValueError, match="exceeds"):
+        plan_orthomosaic_path(request, drone)
+    assert plan_swarm_orthomosaic(request, [drone]) == (False, None)
+    assert plan_swarm_orthomosaic(request, [drone, DroneSpec("bravo")]) == (
+        True,
+        {"alpha": [], "bravo": expected},
+    )
+
+
+def test_feasible_split_requires_moving_a_whole_pass() -> None:
+    passes = [
+        CapturePass([(x + 5, 0)], 10, (x, 0), (x + 10, 0)) for x in [0, 10, 20, 30]
+    ]
+    starts = {"alpha": (40, 0), "bravo": (0, 0)}
+    # Only bravo can cover the first pass. Alpha can cover the other three.
+    assert _fit_budgets(
+        passes,
+        {"alpha": (2, 4, True), "bravo": (0, 2, False)},
+        starts,
+        {"alpha": 60, "bravo": 20},
+        0,
+        set(starts),
+    ) == {"bravo": (0, 1, False), "alpha": (1, 4, True)}
