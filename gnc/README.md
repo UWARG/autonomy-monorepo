@@ -114,3 +114,63 @@ with an empty list for a drone without a pass. Invalid requests return
   turn arc) and is configurable via `ScanRequest.turn_penalty_m`.
 - **Spherical Earth model.** Local east/north projection uses the IUGG mean
   Earth radius; accurate to sub-meter over scan-scale regions.
+
+## Deconfliction
+
+Checks planned drone paths before flight and reports every place where two
+drones would come closer than a minimum separation distance.
+
+### Usage
+
+```python
+from deconfliction import find_conflicts
+
+paths = {
+    "drone_1": [Coordinate(lat, lon, alt), ...],  # current position, then setpoints
+    "drone_2": [Coordinate(lat, lon, alt)],       # one point = hovering
+}
+
+conflicts = find_conflicts(paths, min_separation_m=5.0)
+
+for c in conflicts:
+    c.drone_a, c.segment_a     # first drone and which leg (0 = first leg)
+    c.drone_b, c.segment_b     # second drone and which leg
+    c.point_a, c.point_b       # closest points on each leg, as Coordinates
+    c.distance_m               # how close they get
+```
+
+An empty list means every pair of paths stays at least `min_separation_m` apart.
+
+### How it works
+
+1. **Local coordinates** — all setpoints are converted to east/north meters
+   around a shared anchor, so distances are plain Euclidean.
+2. **Legs** — consecutive setpoints become straight segments. A drone with one
+   setpoint becomes a zero-length segment so it is still checked.
+3. **Sweep and prune** — segments are sorted by their west edge and swept from
+   west to east. Each segment is only compared with "active" segments whose
+   east/west and north/south ranges come within `min_separation_m` of it.
+4. **Exact check** — surviving pairs get the exact segment-to-segment distance:
+   0 if they cross, otherwise the closest endpoint-to-segment distance.
+
+This finds the same conflicts as checking every pair of segments (tested
+against a brute-force reference on 200 random scenarios), but skips pairs that
+are obviously far apart.
+
+### Package layout
+
+| File | Responsibility |
+|---|---|
+| `geometry.py` | orientation test, closest points between segments, path to segments |
+| `conflicts.py` | `find_conflicts` (sweep and prune + exact check) |
+
+### Assumptions and limitations
+
+- **Horizontal only.** Altitude is ignored, so drones stacked at different
+  heights are still flagged. This is conservative.
+- **No timing.** Paths are compared as shapes. Two drones that cross the same
+  spot minutes apart are reported as a conflict.
+- **A drone's own legs are never compared** with each other.
+- **Complexity.** With S segments in total: O(S log S) to sort, plus the exact
+  checks on nearby pairs. If every segment overlaps every other east/west, it
+  degrades to O(S²), the same as brute force.
