@@ -3,8 +3,8 @@ import random
 
 import pytest
 
-from deconfliction import closest_points, find_conflicts, orientation, to_segments, find_conflicts_sweep
-from utils.src.coordinates import enu_to_coordinate
+from deconfliction import closest_points, find_conflicts, orientation, to_segments
+from utils.src.coordinates import anchor_for_boundary, coordinate_to_enu, enu_to_coordinate
 from utils.src.types import Coordinate
 
 ORIGIN = Coordinate(43.4717, -80.5414, 0.0)
@@ -104,7 +104,25 @@ def conflict_pairs(conflicts):
     )
 
 
-def test_sweep_matches_brute_force():
+def brute_force_pairs(paths, min_separation_m):
+    """Reference answer: check every segment against every other drone's segments."""
+    anchor = anchor_for_boundary([p for setpoints in paths.values() for p in setpoints])
+    segments = {
+        drone: to_segments([coordinate_to_enu(anchor, p) for p in setpoints])
+        for drone, setpoints in paths.items()
+    }
+    drones = list(paths)
+    pairs = []
+    for i, drone_a in enumerate(drones):
+        for drone_b in drones[i + 1:]:
+            for index_a, (p1, p2) in enumerate(segments[drone_a]):
+                for index_b, (q1, q2) in enumerate(segments[drone_b]):
+                    if math.dist(*closest_points(p1, p2, q1, q2)) < min_separation_m:
+                        pairs.append(((drone_a, index_a), (drone_b, index_b)))
+    return sorted(pairs)
+
+
+def test_find_conflicts_matches_brute_force():
     rng = random.Random(0)
     for _ in range(200):
         paths = {
@@ -114,18 +132,25 @@ def test_sweep_matches_brute_force():
             ]
             for d in range(rng.randint(2, 6))
         }
-        assert conflict_pairs(find_conflicts_sweep(paths, 10)) == conflict_pairs(
-            find_conflicts(paths, 10)
-        )
+        assert conflict_pairs(find_conflicts(paths, 10)) == brute_force_pairs(paths, 10)
 
 
-def test_sweep_skips_far_apart_drones():
+def test_find_conflicts_skips_far_apart_drones():
     paths = {
         "A": [at(0, 0), at(10, 0)],
         "B": [at(3, 2), at(8, 2)],
         "C": [at(100, 0), at(110, 0)],
     }
-    [conflict] = find_conflicts_sweep(paths, min_separation_m=5)
+    [conflict] = find_conflicts(paths, min_separation_m=5)
     assert {conflict.drone_a, conflict.drone_b} == {"A", "B"}
     assert conflict.distance_m == pytest.approx(2, abs=0.05)
-    
+
+
+def test_find_conflicts_reports_drones_in_input_order():
+    # B starts further west, so the sweep reaches it first, but A is listed first.
+    paths = {"A": [at(50, 0), at(100, 0)], "B": [at(0, 3), at(100, 3)]}
+    [conflict] = find_conflicts(paths, min_separation_m=5)
+    assert (conflict.drone_a, conflict.drone_b) == ("A", "B")
+    # point_a must be on A's path (north = 0), not B's (north = 3).
+    assert conflict.point_a.lat == pytest.approx(at(75, 0).lat, abs=1e-6)
+    assert conflict.point_b.lat == pytest.approx(at(75, 3).lat, abs=1e-6)
