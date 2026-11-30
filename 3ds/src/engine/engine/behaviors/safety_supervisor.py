@@ -1,10 +1,9 @@
 """
 Fence safety behaviors.
 
-``CheckFenceBreach`` is the condition the safety selector branches on,
-``WarnNearFence`` logs proximity warnings without touching the mission, and
-``RecoverIntoGeofence`` flies the drone to the target the breach check stages.
-Warnings are logged and sent to the GCS; the engine never changes flight mode.
+Critical breach detection lives in the standalone safety monitor; the tree only
+consumes its stop verdict. ``WarnNearFence`` logs proximity warnings without
+touching the mission. Neither behavior changes flight mode.
 """
 
 from __future__ import annotations
@@ -13,24 +12,24 @@ import math
 
 import py_trees
 import rclpy.node
-from airside_interfaces.msg import Coordinate as CoordinateMsg
 from geometry_msgs.msg import TwistStamped
 from mavros_msgs.msg import State
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import NavSatFix
-from std_msgs.msg import Float64
+from std_msgs.msg import Bool, Float64
 
 from engine import blackboard_keys
-from engine.constants import GUIDED_MODE
-from engine.fence import SAFE_HOLD_S, Fence
+from engine.constants import (
+    GUIDED_MODE,
+    MAVROS_GLOBAL_POSITION_TOPIC,
+    MAVROS_REL_ALT_TOPIC,
+    MAVROS_STATE_TOPIC,
+    MAVROS_VELOCITY_TOPIC,
+    SAFETY_STOP_TOPIC,
+)
+from engine.fence import Fence
 from engine.ground_log import send_to_ground
 from utils.src.types import Coordinate
-
-_STATE_TOPIC = "mavros/state"
-_POSITION_TOPIC = "mavros/global_position/global"
-_ALTITUDE_TOPIC = "mavros/global_position/rel_alt"
-_VELOCITY_TOPIC = "mavros/local_position/velocity_local"
-_TARGET_TOPIC = "position_controller/target"
 
 # Position or altitude older than this is treated as unknown; velocity older
 # than this is treated as zero.
@@ -42,14 +41,19 @@ _GROUND_WARNING_INTERVAL_S = 5.0
 class FenceTelemetry:
     """Mixin that tracks the drone's position, velocity and flight state."""
 
-    def setup(self, **kwargs: rclpy.node.Node) -> None:
-        self._node = kwargs["node"]
+    def setup(self, node: rclpy.node.Node, fence: Fence | None = None) -> None:
+        self._node = node
+        self._fence_override = fence
 
-        # Separate client: subclasses use self.blackboard for their own keys.
-        self._fence_bb = self.attach_blackboard_client(name=f"{self.name}/fence")
-        self._fence_bb.register_key(
-            key=blackboard_keys.GEOFENCE, access=py_trees.common.Access.READ
-        )
+        if fence is None and hasattr(self, "attach_blackboard_client"):
+            # Tree behaviors read the fence loaded by LoadGeofence; the
+            # standalone monitor passes its own fence instead.
+            self._fence_bb = self.attach_blackboard_client(
+                name=f"{self.name}/fence"
+            )
+            self._fence_bb.register_key(
+                key=blackboard_keys.GEOFENCE, access=py_trees.common.Access.READ
+            )
 
         self._state: State | None = None
         self._fix: NavSatFix | None = None
@@ -60,22 +64,35 @@ class FenceTelemetry:
         self._velocity_at_s = 0.0
 
         self._subscriptions = [
-            self._node.create_subscription(State, _STATE_TOPIC, self._on_state, 10),
             self._node.create_subscription(
-                NavSatFix, _POSITION_TOPIC, self._on_fix, qos_profile_sensor_data
+                State, MAVROS_STATE_TOPIC, self._on_state, 10
             ),
             self._node.create_subscription(
-                Float64, _ALTITUDE_TOPIC, self._on_altitude, qos_profile_sensor_data
+                NavSatFix,
+                MAVROS_GLOBAL_POSITION_TOPIC,
+                self._on_fix,
+                qos_profile_sensor_data,
             ),
             self._node.create_subscription(
-                TwistStamped, _VELOCITY_TOPIC, self._on_velocity, qos_profile_sensor_data
+                Float64,
+                MAVROS_REL_ALT_TOPIC,
+                self._on_altitude,
+                qos_profile_sensor_data,
+            ),
+            self._node.create_subscription(
+                TwistStamped,
+                MAVROS_VELOCITY_TOPIC,
+                self._on_velocity,
+                qos_profile_sensor_data,
             ),
         ]
 
     def _fence(self) -> Fence | None:
+        if self._fence_override is not None:
+            return self._fence_override
         try:
             return self._fence_bb.get(blackboard_keys.GEOFENCE)
-        except KeyError:
+        except (AttributeError, KeyError):
             return None
 
     def _now_s(self) -> float:
@@ -134,77 +151,34 @@ class FenceTelemetry:
         return position, velocity
 
 
-class CheckFenceBreach(FenceTelemetry, py_trees.behaviour.Behaviour):
+class CheckSafetyStop(py_trees.behaviour.Behaviour):
     """
-    Succeeds while the drone is breached or recovering, fails while clear.
+    Stops the mission while the independent safety monitor reports a breach.
 
-    Also stages the recovery target on the blackboard for
-    ``RecoverIntoGeofence``. Recovery only ends once the drone has stayed clear
-    of the warning margins for ``SAFE_HOLD_S``, so it is not handed straight
-    back to a mission that would fly it at the fence again.
+    Returns RUNNING when the monitor is active, so a higher-priority selector
+    branch prevents the rest of the tree from being ticked. Warnings never
+    reach this verdict: only the monitor's latched breach flag does.
     """
 
-    def __init__(self, name: str = "CheckFenceBreach") -> None:
+    def __init__(self, name: str = "CheckSafetyStop") -> None:
         super().__init__(name=name)
 
-        self.blackboard = self.attach_blackboard_client(name=self.name)
-        self.blackboard.register_key(
-            key=blackboard_keys.GEOFENCE_TARGET,
-            access=py_trees.common.Access.WRITE,
+    def setup(self, **kwargs: rclpy.node.Node) -> None:
+        self._node = kwargs["node"]
+        self._stop = False
+        self._subscription = self._node.create_subscription(
+            Bool, SAFETY_STOP_TOPIC, self._on_stop, 10
         )
 
-        self._recovering = False
-        self._clear_since_s: float | None = None
-
-    def _stop_recovering(self) -> None:
-        self._recovering = False
-        self._clear_since_s = None
+    def _on_stop(self, msg: Bool) -> None:
+        self._stop = msg.data
 
     def update(self) -> py_trees.common.Status:
-        fence = self._fence()
-        if fence is None or not self._commanding():
-            self._stop_recovering()
-            return py_trees.common.Status.FAILURE
-
-        now_s = self._now_s()
-        reading = self._position_and_velocity(now_s)
-        if reading is None:
-            # Keep recovering through a blind spot rather than resuming the
-            # mission with no idea where the drone is.
-            return (
-                py_trees.common.Status.SUCCESS
-                if self._recovering
-                else py_trees.common.Status.FAILURE
-            )
-
-        position, velocity = reading
-        if not self._recovering:
-            if not fence.breached(position):
-                return py_trees.common.Status.FAILURE
-            self._recovering = True
-            self._node.get_logger().warning(
-                f"{self.name}: fence breached, taking over the mission"
-            )
-            send_to_ground(self._node, "ENG: fence breach - recovering")
-
-        if not fence.near(position, velocity):
-            if self._clear_since_s is None:
-                self._clear_since_s = now_s
-            elif now_s - self._clear_since_s >= SAFE_HOLD_S:
-                self._stop_recovering()
-                self._node.get_logger().info(
-                    f"{self.name}: back inside the fence, resuming the mission"
-                )
-                send_to_ground(self._node, "ENG: back inside fence - resuming")
-                return py_trees.common.Status.FAILURE
-        else:
-            self._clear_since_s = None
-
-        self.blackboard.set(
-            blackboard_keys.GEOFENCE_TARGET,
-            fence.recovery_coordinate(position),
-        )
-        return py_trees.common.Status.SUCCESS
+        if self._stop:
+            self.feedback_message = "critical safety stop"
+            return py_trees.common.Status.RUNNING
+        self.feedback_message = ""
+        return py_trees.common.Status.FAILURE
 
 
 class WarnNearFence(FenceTelemetry, py_trees.behaviour.Behaviour):
@@ -220,7 +194,7 @@ class WarnNearFence(FenceTelemetry, py_trees.behaviour.Behaviour):
         super().__init__(name=name)
 
     def setup(self, **kwargs: rclpy.node.Node) -> None:
-        super().setup(**kwargs)
+        super().setup(node=kwargs["node"])
         self._last_detail: str | None = None
         self._last_ground_warning_s: float | None = None
 
@@ -257,48 +231,3 @@ class WarnNearFence(FenceTelemetry, py_trees.behaviour.Behaviour):
             self._last_detail = None
             self._last_ground_warning_s = None
         return py_trees.common.Status.FAILURE
-
-
-class RecoverIntoGeofence(py_trees.behaviour.Behaviour):
-    """
-    Flies the drone to the recovery target staged by ``CheckFenceBreach``.
-
-    Returns RUNNING while the target is being flown; the safety selector
-    preempts this branch once ``CheckFenceBreach`` reports the drone clear.
-    """
-
-    def __init__(self, name: str = "RecoverIntoGeofence") -> None:
-        super().__init__(name=name)
-
-        self.blackboard = self.attach_blackboard_client(name=self.name)
-        self.blackboard.register_key(
-            key=blackboard_keys.GEOFENCE_TARGET,
-            access=py_trees.common.Access.READ,
-        )
-
-    def setup(self, **kwargs: rclpy.node.Node) -> None:
-        self._node = kwargs["node"]
-        self._publisher = self._node.create_publisher(
-            msg_type=CoordinateMsg,
-            topic=_TARGET_TOPIC,
-            qos_profile=10,
-        )
-
-    def update(self) -> py_trees.common.Status:
-        try:
-            target = self.blackboard.get(blackboard_keys.GEOFENCE_TARGET)
-        except KeyError:
-            self._node.get_logger().error(
-                f"{self.name}: no recovery target staged"
-            )
-            return py_trees.common.Status.FAILURE
-
-        self._publisher.publish(
-            CoordinateMsg(lat=target.lat, lon=target.lon, alt=target.alt)
-        )
-        self.feedback_message = f"recovering to {target}"
-        self._node.get_logger().warning(
-            f"{self.name}: {self.feedback_message}",
-            throttle_duration_sec=5.0,
-        )
-        return py_trees.common.Status.RUNNING

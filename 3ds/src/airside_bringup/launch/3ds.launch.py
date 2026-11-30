@@ -24,7 +24,7 @@ def generate_launch_description() -> LaunchDescription:
                 default_value=PathJoinSubstitution(
                     [FindPackageShare("engine"), "config", "geofence.yaml"]
                 ),
-                description="Shared geofence config for the engine and position controller",
+                description="Shared geofence config for the engine, safety monitor and position controller",
             ),
             Node(
                 package="mavros",
@@ -79,6 +79,15 @@ def generate_launch_description() -> LaunchDescription:
                 package="navigation",
                 executable="position_controller",
                 name="position_controller",
+                output="both",
+                respawn=True,
+                respawn_delay=2.0,
+                parameters=[{"geofence_file": LaunchConfiguration("geofence_file")}],
+            ),
+            Node(
+                package="engine",
+                executable="safety_monitor",
+                name="safety_monitor",
                 output="both",
                 respawn=True,
                 respawn_delay=2.0,

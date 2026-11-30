@@ -15,10 +15,9 @@ from engine.behaviors.geofence import Geofence, LoadGeofence
 from engine.behaviors.guided_mode_gate import PauseUnlessGuided
 from engine.behaviors.navigation.record_launch_point import RecordLaunchPoint
 from engine.behaviors.navigation.takeoff import Takeoff
-from engine.behaviors.safety_supervisor import WarnNearFence
+from engine.behaviors.safety_supervisor import CheckSafetyStop, WarnNearFence
 from engine.constants import TICK_PERIOD_MS, UNICODE_TREE_DEBUG
 from engine.subtrees.land import create_land_subtree
-from engine.subtrees.safety import create_fence_breach_subtree
 from engine.subtrees.setpoints import create_setpoints_subtree
 
 
@@ -35,10 +34,11 @@ def create_root() -> py_trees.behaviour.Behaviour:
     mission (without resetting its progress) until the pilot selects GUIDED,
     and again whenever the pilot takes back control, so returning to GUIDED
     resumes the mission where it left off. LoadGeofence reads the fence from
-    config/geofence.yaml; SafetySupervisor logs a warning as the drone nears
-    it, and preempts the mission when it is breached, flies it back inside,
-    then lets the mission resume where it left off. The final MissionComplete
-    node holds the tree in RUNNING after landing.
+    config/geofence.yaml. The independent safety monitor owns breach recovery;
+    SafetySupervisor logs warnings near the fence and stops the mission tree
+    while the monitor reports a critical stop, then lets the mission resume
+    where it left off. The final MissionComplete node holds the tree in RUNNING
+    after landing.
 
     ```
     Root [Sequence]
@@ -47,9 +47,7 @@ def create_root() -> py_trees.behaviour.Behaviour:
     └── SafetyAndGeofence [Parallel SuccessOnOne]
         ├── Geofence (background upload)
         └── SafetySupervisor [Selector]
-            ├── FenceBreach [Sequence]
-            │   ├── CheckFenceBreach
-            │   └── RecoverIntoGeofence
+            ├── CheckSafetyStop (safety monitor verdict)
             ├── WarnNearFence
             └── PauseUnlessGuided
                 └── Mission [Sequence]
@@ -77,7 +75,7 @@ def create_root() -> py_trees.behaviour.Behaviour:
         name="SafetySupervisor",
         memory=False,
         children=[
-            create_fence_breach_subtree(),
+            CheckSafetyStop(),
             WarnNearFence(),
             PauseUnlessGuided(child=mission),
         ],

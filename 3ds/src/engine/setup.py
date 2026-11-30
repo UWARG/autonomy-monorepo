@@ -26,6 +26,7 @@ setup(
         "console_scripts": [
             "manager = engine.manager:main",
             "heartbeat = engine.heartbeat_node:main",
+            "safety_monitor = engine.safety_monitor_node:main",
         ],
     },
 )

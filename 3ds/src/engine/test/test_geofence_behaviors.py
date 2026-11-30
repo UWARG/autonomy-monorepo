@@ -10,16 +10,17 @@ from engine.behaviors.commands.wait_for_setpoint import WaitForSetpoint
 from engine.behaviors.geofence import Geofence
 from engine.behaviors.guided_mode_gate import PauseUnlessGuided
 from engine.behaviors.safety_supervisor import (
-    CheckFenceBreach,
-    RecoverIntoGeofence,
+    CheckSafetyStop,
+    FenceTelemetry,
     WarnNearFence,
 )
-from engine.constants import GUIDED_MODE
+from engine.constants import GUIDED_MODE, POSITION_TARGET_TOPIC, SAFETY_STOP_TOPIC
 from engine.fence import RECOVERY_MARGIN_M, Fence
+from engine.safety_monitor_node import SafetyMonitor
 from geometry_msgs.msg import TwistStamped
 from mavros_msgs.msg import State
 from sensor_msgs.msg import NavSatFix
-from std_msgs.msg import Float64
+from std_msgs.msg import Bool, Float64
 
 from utils.src.waypoint_utils import parse_geofence_file
 
@@ -128,12 +129,36 @@ def _feed(behavior, node, lat, lon, alt=10.0, velocity=(0.0, 0.0, 0.0)):
     behavior._on_velocity(twist)
 
 
-def _staged_target():
-    reader = py_trees.blackboard.Client(name="test_target_reader")
-    reader.register_key(
-        key=blackboard_keys.GEOFENCE_TARGET, access=py_trees.common.Access.READ
+def _monitor(fence):
+    monitor = object.__new__(SafetyMonitor)
+    monitor._fence = fence
+    monitor._stopped = False
+    monitor._clear_since_s = None
+    monitor._recovery_target = None
+    monitor._clock = _Clock()
+    monitor._logger = _Logger()
+    monitor._publishers = {}
+    monitor.get_clock = lambda: monitor._clock
+    monitor.get_logger = lambda: monitor._logger
+    monitor.create_subscription = lambda *args, **kwargs: object()
+    monitor.create_publisher = (
+        lambda msg_type=None, topic=None, qos_profile=None: monitor._publishers.setdefault(
+            topic, _Publisher()
+        )
     )
-    return reader.get(blackboard_keys.GEOFENCE_TARGET)
+    monitor._stop_pub = monitor.create_publisher(Bool, SAFETY_STOP_TOPIC, 10)
+    monitor._target_pub = monitor.create_publisher(
+        CoordinateMsg, POSITION_TARGET_TOPIC, 10
+    )
+
+    telemetry = FenceTelemetry()
+    telemetry.setup(monitor, fence)
+    monitor._telemetry = telemetry
+    return monitor
+
+
+def _stops(monitor):
+    return [message.data for message in monitor._publishers[SAFETY_STOP_TOPIC].messages]
 
 
 def test_warn_near_fence_sends_immediately_on_band_entry(fence):
@@ -229,52 +254,66 @@ def test_warning_never_succeeds_when_breached(fence):
     assert len(_texts(node)) == 1
 
 
-def test_breach_takes_over_recovers_and_releases(fence):
-    node = _Node()
-    check = CheckFenceBreach()
-    check.setup(node=node)
+def test_safety_monitor_latches_breach_recovers_and_releases(fence):
+    monitor = _monitor(fence)
 
-    _feed(check, node, *HOME)
-    assert check.update() == py_trees.common.Status.FAILURE
-    assert _texts(node) == []
+    _feed(monitor._telemetry, monitor, *HOME)
+    monitor._on_tick()
+    assert _stops(monitor)[-1] is False
+    assert monitor._publishers[POSITION_TARGET_TOPIC].messages == []
 
-    _feed(check, node, *NEAR_EDGE)
-    assert check.update() == py_trees.common.Status.FAILURE
-    assert _texts(node) == []
+    # A warning-band position must not trigger the critical stop.
+    _feed(monitor._telemetry, monitor, *NEAR_EDGE)
+    monitor._on_tick()
+    assert _stops(monitor)[-1] is False
 
-    node._clock.time_s = 101.0
-    _feed(check, node, *OUTSIDE_NOTCH)
-    assert check.update() == py_trees.common.Status.SUCCESS
-    assert "ENG: fence breach - recovering" in _texts(node)
+    monitor._clock.time_s = 101.0
+    _feed(monitor._telemetry, monitor, *OUTSIDE_NOTCH)
+    monitor._on_tick()
+    assert _stops(monitor)[-1] is True
+    assert "ENG: fence breach - recovering" in _texts(monitor)
 
-    target = _staged_target()
+    target = monitor._publishers[POSITION_TARGET_TOPIC].messages[-1]
     assert fence.contains(target)
     assert fence.clearance_m(target) >= RECOVERY_MARGIN_M - 0.5
 
-    recover = RecoverIntoGeofence()
-    recover.setup(node=node)
-    assert recover.update() == py_trees.common.Status.RUNNING
-    published = node._publishers["position_controller/target"].messages[-1]
-    assert (published.lat, published.lon, published.alt) == (
-        target.lat,
-        target.lon,
-        target.alt,
-    )
-
     # A blind spot must not hand control back to the mission.
-    node._clock.time_s = 104.0
-    assert check.update() == py_trees.common.Status.SUCCESS
+    target_count = len(monitor._publishers[POSITION_TARGET_TOPIC].messages)
+    monitor._clock.time_s = 104.0
+    monitor._on_tick()
+    assert _stops(monitor)[-1] is True
+    assert len(monitor._publishers[POSITION_TARGET_TOPIC].messages) == target_count + 1
 
-    _feed(check, node, target.lat, target.lon, target.alt)
-    assert check.update() == py_trees.common.Status.SUCCESS
-    node._clock.time_s = 105.0
-    _feed(check, node, target.lat, target.lon, target.alt)
-    assert check.update() == py_trees.common.Status.SUCCESS
+    _feed(monitor._telemetry, monitor, target.lat, target.lon, target.alt)
+    monitor._on_tick()
+    assert _stops(monitor)[-1] is True
+    monitor._clock.time_s = 105.0
+    _feed(monitor._telemetry, monitor, target.lat, target.lon, target.alt)
+    monitor._on_tick()
+    assert _stops(monitor)[-1] is True
 
-    node._clock.time_s = 108.0
-    _feed(check, node, target.lat, target.lon, target.alt)
-    assert check.update() == py_trees.common.Status.FAILURE
-    assert "ENG: back inside fence - resuming" in _texts(node)
+    monitor._clock.time_s = 108.0
+    _feed(monitor._telemetry, monitor, target.lat, target.lon, target.alt)
+    monitor._on_tick()
+    assert _stops(monitor)[-1] is False
+    assert "ENG: back inside fence - resuming" in _texts(monitor)
+
+
+def test_safety_monitor_stops_when_the_fence_is_unavailable():
+    monitor = _monitor(None)
+    monitor._on_tick()
+    assert _stops(monitor)[-1] is True
+
+
+def test_safety_guard_consumes_the_monitor_verdict():
+    guard = CheckSafetyStop()
+    guard.setup(node=_Node())
+
+    assert guard.update() == py_trees.common.Status.FAILURE
+    guard._on_stop(Bool(data=True))
+    assert guard.update() == py_trees.common.Status.RUNNING
+    guard._on_stop(Bool(data=False))
+    assert guard.update() == py_trees.common.Status.FAILURE
 
 
 def test_setpoint_outside_fence_is_rejected(fence):
@@ -307,18 +346,6 @@ def test_safety_preemption_preserves_mission_progress():
             self.ticks += 1
             return py_trees.common.Status.RUNNING
 
-    class _SafetyBranch(py_trees.behaviour.Behaviour):
-        def __init__(self):
-            super().__init__("safety")
-            self.active = False
-
-        def update(self):
-            return (
-                py_trees.common.Status.RUNNING
-                if self.active
-                else py_trees.common.Status.FAILURE
-            )
-
     def tick(tree):
         for _ in tree.tick():
             pass
@@ -333,21 +360,22 @@ def test_safety_preemption_preserves_mission_progress():
     state.armed = True
     gate._state_callback(state)
 
-    safety = _SafetyBranch()
+    guard = CheckSafetyStop()
+    guard.setup(node=node)
     tree = py_trees.composites.Selector(
-        name="SafetySupervisor", memory=False, children=[safety, gate]
+        name="SafetySupervisor", memory=False, children=[guard, gate]
     )
 
     tick(tree)
     assert mission.ticks == 1
 
-    safety.active = True
+    guard._on_stop(Bool(data=True))
     tick(tree)
     assert gate.status == py_trees.common.Status.INVALID
     assert mission.status == py_trees.common.Status.RUNNING
     assert mission.ticks == 1
 
-    safety.active = False
+    guard._on_stop(Bool(data=False))
     tick(tree)
     assert mission.ticks == 2
     assert gate.status == py_trees.common.Status.RUNNING
