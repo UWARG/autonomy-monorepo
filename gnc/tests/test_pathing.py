@@ -11,7 +11,12 @@ from utils.src.coordinates import (
     rotate_point,
 )
 from orthomosaic.decompose import HORIZONTAL, decompose_polygon, order_cells
-from orthomosaic.footprint import derive_altitude, ground_footprint, spacings
+from orthomosaic.footprint import (
+    derive_altitude,
+    ground_footprint,
+    ground_sample_distance,
+    spacings,
+)
 from orthomosaic.models import CameraSpec, ScanRequest
 from orthomosaic.pathing import _candidate_angles, _evaluate_orientation, plan_orthomosaic_path
 from orthomosaic.sweep import SweepParams, default_turn_penalty_m, sweep_cell
@@ -23,6 +28,7 @@ ARDUCAM = CameraSpec(
     image_height_px=720,
     horizontal_fov_rad=math.radians(80),
     vertical_fov_rad=math.radians(55),
+    exposure_time_s=0.002,
 )
 
 
@@ -256,3 +262,27 @@ def test_orientation_retains_ordered_cell_sweeps():
     expected_straight = sum(result.straight_length_m for result in per_cell)
     expected_turns = sum(result.turn_count for result in per_cell) + (len(cells) - 1)
     assert cost == pytest.approx(expected_straight + penalty * expected_turns)
+
+
+
+def test_plan_speed_limited_by_blur():
+    plan = plan_orthomosaic_path(make_request(enu_rect_boundary(200.0, 50.0)))
+    _, gsd_y = ground_sample_distance(plan.altitude_agl_m, ARDUCAM)
+    expected = gsd_y * ARDUCAM.allowed_blur_px / ARDUCAM.exposure_time_s
+    assert plan.blur_limited_speed_m_s == pytest.approx(expected)
+    assert expected < 10.0
+    assert plan.max_survey_speed_m_s == pytest.approx(expected)
+
+
+def test_plan_speed_capped_by_airframe():
+    boundary = enu_rect_boundary(200.0, 50.0)
+    plan = plan_orthomosaic_path(make_request(boundary, max_airframe_speed_m_s=2.0))
+    assert plan.blur_limited_speed_m_s > 2.0
+    assert plan.max_survey_speed_m_s == 2.0
+
+
+@pytest.mark.parametrize("speed", [0.0, -1.0, math.nan, math.inf])
+def test_plan_rejects_invalid_airframe_speed(speed):
+    boundary = enu_rect_boundary(200.0, 50.0)
+    with pytest.raises(ValueError, match="max_airframe_speed_m_s"):
+        plan_orthomosaic_path(make_request(boundary, max_airframe_speed_m_s=speed))

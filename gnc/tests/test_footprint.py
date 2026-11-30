@@ -1,8 +1,10 @@
 import math
+from dataclasses import replace
 
 import pytest
 
 from orthomosaic.footprint import (
+    blur_limited_speed,
     derive_altitude,
     ground_footprint,
     ground_sample_distance,
@@ -15,6 +17,7 @@ ARDUCAM = CameraSpec(
     image_height_px=720,
     horizontal_fov_rad=math.radians(80),
     vertical_fov_rad=math.radians(55),
+    exposure_time_s=0.002,
 )
 
 
@@ -60,6 +63,7 @@ def test_square_camera_symmetric_altitude():
         image_height_px=640,
         horizontal_fov_rad=math.radians(60),
         vertical_fov_rad=math.radians(60),
+        exposure_time_s=0.002,
     )
     assert derive_altitude(camera, 0.02) == pytest.approx(
         0.02 * 640 / (2.0 * math.tan(math.radians(30)))
@@ -76,13 +80,13 @@ def test_derive_altitude_rejects_nonpositive_gsd():
 @pytest.mark.parametrize(
     "camera",
     [
-        CameraSpec(0, 720, math.radians(80), math.radians(55)),
-        CameraSpec(-1, 720, math.radians(80), math.radians(55)),
-        CameraSpec(1280, 0, math.radians(80), math.radians(55)),
-        CameraSpec(1280, 720, 0.0, math.radians(55)),
-        CameraSpec(1280, 720, math.pi, math.radians(55)),
-        CameraSpec(1280, 720, math.radians(80), 0.0),
-        CameraSpec(1280, 720, math.radians(80), math.pi),
+        CameraSpec(0, 720, math.radians(80), math.radians(55), 0.002),
+        CameraSpec(-1, 720, math.radians(80), math.radians(55), 0.002),
+        CameraSpec(1280, 0, math.radians(80), math.radians(55), 0.002),
+        CameraSpec(1280, 720, 0.0, math.radians(55), 0.002),
+        CameraSpec(1280, 720, math.pi, math.radians(55), 0.002),
+        CameraSpec(1280, 720, math.radians(80), 0.0, 0.002),
+        CameraSpec(1280, 720, math.radians(80), math.pi, 0.002),
     ],
 )
 def test_ground_footprint_rejects_invalid_camera(camera):
@@ -96,3 +100,31 @@ def test_spacings_rejects_invalid_overlaps(overlap):
         spacings(23.0, 14.0, forward_overlap=overlap, side_overlap=0.65)
     with pytest.raises(ValueError):
         spacings(23.0, 14.0, forward_overlap=0.75, side_overlap=overlap)
+
+
+def test_blur_limited_speed_matches_hand_calculation():
+    assert blur_limited_speed(0.02, ARDUCAM) == pytest.approx(5.0)
+
+
+def test_blur_limited_speed_scales_with_blur_and_exposure():
+    base = blur_limited_speed(0.02, ARDUCAM)
+    double_blur = replace(ARDUCAM, allowed_blur_px=1.0)
+    double_exposure = replace(ARDUCAM, exposure_time_s=0.004)
+    assert blur_limited_speed(0.02, double_blur) == pytest.approx(2.0 * base)
+    assert blur_limited_speed(0.02, double_exposure) == pytest.approx(0.5 * base)
+
+
+@pytest.mark.parametrize("field", ["exposure_time_s", "allowed_blur_px"])
+@pytest.mark.parametrize("value", [0.0, -1.0, math.nan, math.inf])
+def test_blur_fields_reject_invalid_values(field, value):
+    camera = replace(ARDUCAM, **{field: value})
+    with pytest.raises(ValueError):
+        ground_footprint(10.0, camera)
+    with pytest.raises(ValueError):
+        blur_limited_speed(0.02, camera)
+
+
+@pytest.mark.parametrize("gsd", [0.0, -0.02, math.nan, math.inf])
+def test_blur_limited_speed_rejects_invalid_gsd(gsd):
+    with pytest.raises(ValueError):
+        blur_limited_speed(gsd, ARDUCAM)
