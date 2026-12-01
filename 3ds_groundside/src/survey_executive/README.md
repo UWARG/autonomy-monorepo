@@ -25,6 +25,7 @@ executive = SurveyExecutive(
     request,
     manager,                    # the drone state manager (#153)
     stitcher_rejections=lambda: stitcher.rejections,
+    stitcher_clusters=stitcher.photo_clusters,
 )
 executive.start()               # validates, plans, starts sending setpoints
 runner = SurveyRunner(executive)
@@ -46,9 +47,9 @@ runner.stop()                   # also aborts the survey if it is still running
   `send_location_command_sync(...)` (`DroneManagerLike`), so the unit tests
   run on a fake fleet.
 - Feeding photos to the stitcher stays with the caller. The executive only
-  reads `stitcher.rejections`, and matches them to photos by
-  `(drone_id, image_id)`, so a photo without an `image_id` never counts as
-  coverage. Photos sent before `start()` or after the end are dropped, a
+  reads `stitcher.rejections` and `stitcher.photo_clusters()`, and matches
+  them to photos by `(drone_id, image_id)`, so a photo without an
+  `image_id` never counts as coverage. Photos sent before `start()` or after the end are dropped, a
   photo sent twice counts once, and only each photo's metadata is queued.
 - `tick()` sends the drone commands while holding the executive's lock, so
   `progress()` and `abort()` wait for it. Keep the manager's
@@ -62,9 +63,11 @@ PLANNING -> SURVEYING -> RESHOOTING -> ... -> COMPLETE
      +------------+-------------+--> ABORTED (bad input or operator abort)
 ```
 
-- When every setpoint of a round is flown, the executive waits `settle_s`
-  for late photos and stitcher rejections, then finds the gaps larger than
-  `min_gap_area_m2`.
+- When every setpoint of a round is flown, the executive waits at least
+  `settle_s` for late photos, and until the stitcher has placed or rejected
+  every photo received, for up to `max_settle_s`. Photos still unprocessed
+  then are logged and count as gaps. It then finds the gaps larger than
+  `min_gap_area_m2`. `photos_pending` in progress shows what it waits on.
   - No gaps: `COMPLETE` with `fully_covered` true.
   - Gaps and reshoot rounds left: it plans the gaps with the orthomosaic
     planner and goes to `RESHOOTING`.
@@ -82,7 +85,7 @@ PLANNING -> SURVEYING -> RESHOOTING -> ... -> COMPLETE
 | `request.py` | `SurveyRequest` and `validate_request` |
 | `planning.py` | Planner setpoints to ordered `Mission`s with stable `task_id`s (`<survey>-<run>-r<round>-<drone>-<index>`, where `<run>` is random per executive so a rerun never reuses an ID) and a yaw along the pass |
 | `footprint.py` | Photo footprint on flat ground from position, roll, pitch, yaw and camera |
-| `coverage.py` | `CoverageMap`: union of accepted footprints, rejected photos excluded, gaps |
+| `coverage.py` | `CoverageMap`: union of accepted footprints in the stitcher's main cluster, rejected photos excluded, gaps |
 | `reshoot.py` | Plans every gap with the orthomosaic planner for the next round, each gap to the drones with the least reshoot work so far |
 | `dispatch.py` | `RouteDispatcher`: per-drone queues, dropout and quarantine |
 | `redistribute.py` | Splits a dropped drone's setpoints among the drones still flying |
@@ -123,6 +126,15 @@ commands stays out. Arriving on the held setpoint finishes it; otherwise it
 is resent. A reshoot round can still send another drone near a held
 setpoint: the planner doesn't know where held drones are.
 
+**Coverage.** A photo counts only if the stitcher placed it in the main
+cluster: the piece of the map covering the most area (ties go to the lowest
+cluster number). Footprints that overlap on paper don't mean the stitcher
+could match the photos, so photos stranded on a separate piece leave gaps
+and the reshoot round flies over them, which joins the pieces once its
+photos match both. If the map splits into two large pieces, the whole
+smaller piece is reshot, not just the seam. Without `stitcher_clusters`
+every accepted photo counts.
+
 **Frames and units.** All coverage maths is in metres east/north of the
 boundary's anchor (`utils/src/coordinates.py`). `ImageMessage` angles are
 degrees; `Mission.yaw` is radians clockwise from north. The camera is
@@ -137,6 +149,7 @@ assumed to point straight down with the image top toward the nose.
 | `max_gsd_ratio` (photos coarser than this times the target GSD don't count) | 1.5 | `SurveyRequest` |
 | `max_reshoot_rounds` | 2 | `SurveyRequest` |
 | `settle_s` | 5.0 | `SurveyExecutive` |
+| `max_settle_s` (assumption until timed with the real stitcher) | 60.0 | `SurveyExecutive` |
 | `ack_timeout_s` | 3.0 | `SurveyExecutive` |
 | `dropout_after_s` | 10.0 | `SurveyExecutive` |
 | `ack_deadline_s` | 10.0 | `SurveyExecutive` |
@@ -146,14 +159,16 @@ assumed to point straight down with the image top toward the nose.
 
 Unit tests are in `tests/unit/survey_executive/`. They run the executive
 against a fake fleet with synthetic level photos: a nominal survey, lost and
-rejected photos reshot, a drone dropped partway, a stuck drone, a drone
+rejected photos reshot, photos the stitcher couldn't join reshot, waiting
+on a slow stitcher and the cap on that wait, a drone dropped partway, a stuck drone, a drone
 that ignores commands, round limits, abort from each state, and random
 dropouts over fixed seeds where every setpoint finishes exactly once or is
 still held by a drone that is down.
 
 `tests/integration/test_survey_executive.py` flies whole surveys with three
 real mock drones over websockets: a nominal run, a drone killed partway, and
-a run where the stitcher rejects a whole route's photos. Each must end
+a run where the stitcher rejects a whole route's photos, and one where it
+can't join a route to the rest of the map. Each must end
 `COMPLETE` and fully covered, with every route flown in planned order. A
 small test-only manager (`tests/integration/survey_harness.py`) stands in
 for #153 and turns each arrival into a photo.

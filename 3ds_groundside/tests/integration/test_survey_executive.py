@@ -1,7 +1,8 @@
 """
 Whole surveys flown by real MockDrones over websockets: a nominal run, a run
-where a drone is killed partway, and a run where the stitcher rejects photos.
-All three must end COMPLETE with the area fully covered.
+where a drone is killed partway, a run where the stitcher rejects photos and
+one where it can't join a route to the rest of the map. All must end
+COMPLETE with the area fully covered.
 """
 
 from __future__ import annotations
@@ -40,25 +41,39 @@ TASK_ID = re.compile(r"^survey-1-[0-9a-f]{8}-r(\d+)-(drone-\d+)-(\d{3})$")
 class StubStitcher:
     """
     Takes every photo and rejects the ones ``reject`` picks by image ID,
-    recording them the way ``ImageStitcher.rejections`` does.
+    recording them the way ``ImageStitcher.rejections`` does. The rest are
+    placed in the cluster ``cluster`` picks, as ``photo_clusters()`` reports.
     """
 
-    def __init__(self, reject: Callable[[str], bool] = lambda image_id: False) -> None:
+    def __init__(
+        self,
+        reject: Callable[[str], bool] = lambda image_id: False,
+        cluster: Callable[[str], int] = lambda image_id: 0,
+    ) -> None:
         self._reject = reject
+        self._cluster = cluster
         self._lock = threading.Lock()
         self._rejections: list[tuple[str, str, str]] = []
+        self._clusters: dict[tuple[str, str], int] = {}
 
     @property
     def rejections(self) -> list[tuple[str, str, str]]:
         with self._lock:
             return list(self._rejections)
 
+    def photo_clusters(self) -> dict[tuple[str, str], int]:
+        with self._lock:
+            return dict(self._clusters)
+
     def add(self, photo: ImageMessage) -> None:
-        if self._reject(photo.image_id):
-            with self._lock:
+        with self._lock:
+            if self._reject(photo.image_id):
                 self._rejections.append(
                     (photo.drone_id, photo.image_id, "too few feature matches")
                 )
+            else:
+                key = (photo.drone_id, photo.image_id)
+                self._clusters[key] = self._cluster(photo.image_id)
 
 
 @pytest.fixture
@@ -80,6 +95,7 @@ def make_executive(
         make_request(),
         fleet.manager,
         stitcher_rejections=lambda: stitcher.rejections,
+        stitcher_clusters=stitcher.photo_clusters,
         settle_s=SETTLE_S,
         ack_timeout_s=ACK_TIMEOUT_S,
         dropout_after_s=DROPOUT_AFTER_S,
@@ -253,4 +269,28 @@ def test_survey_reshoots_photos_the_stitcher_rejected(fleet: FleetHarness) -> No
         if "-r0-" not in task_id
     ]
     assert reshoots, "no reshoot missions were flown"
+    assert_routes_flown_in_order(fleet)
+
+
+def test_survey_reshoots_a_route_the_stitcher_could_not_join(
+    fleet: FleetHarness,
+) -> None:
+    # drone-03's first-round photos are accepted but form their own piece of
+    # the map, so they leave a gap until reshoot photos join the main one.
+    # It must be an edge strip (a middle one is covered by its neighbours'
+    # overlap) and the smaller piece: the stub never merges pieces, so a
+    # stranded piece that is the main one would never be joined.
+    stitcher = StubStitcher(cluster=lambda image_id: int("-r0-drone-03-" in image_id))
+    executive = make_executive(fleet, stitcher)
+
+    progress = fly_survey(fleet, executive)
+
+    assert_fully_covered(progress)
+    assert progress.photos_rejected == 0
+    assert progress.photos_pending == 0
+    assert progress.round_index >= 1
+    stranded = {
+        key for key, cluster in stitcher.photo_clusters().items() if cluster == 1
+    }
+    assert len(stranded) == photos_by_route(fleet, "-r0-drone-03-") > 0
     assert_routes_flown_in_order(fleet)
