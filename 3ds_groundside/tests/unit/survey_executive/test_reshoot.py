@@ -6,7 +6,11 @@ from __future__ import annotations
 
 import pytest
 from shapely.geometry import Point, Polygon, box
-from utils.src.coordinates import anchor_for_boundary, enu_to_coordinate
+from utils.src.coordinates import (
+    anchor_for_boundary,
+    coordinate_to_enu,
+    enu_to_coordinate,
+)
 
 from src.groundside_manager.groundside_manager import DroneState
 from src.survey_executive import plan_routes
@@ -163,3 +167,26 @@ def test_gaps_below_the_minimum_never_reach_the_planner() -> None:
     assert gaps == []
     assert routes == {"drone-01": []}
     assert unplanned == []
+
+
+def test_small_gaps_near_one_drone_are_shared_out() -> None:
+    # Five one-photo gaps right under drone-03; the others are far away.
+    request = make_request()
+    gaps = [box(e, 0.0, e + 2.0, 2.0) for e in (-40.0, -20.0, 0.0, 20.0, 40.0)]
+    drones = [
+        make_drone("drone-01", position=enu_to_coordinate(ANCHOR, -500.0, 500.0)),
+        make_drone("drone-02", position=enu_to_coordinate(ANCHOR, 500.0, 500.0)),
+        make_drone("drone-03", position=enu_to_coordinate(ANCHOR, 0.0, 0.0)),
+    ]
+
+    routes, unplanned = plan_reshoot(request, gaps, ANCHOR, drones, round_index=1)
+
+    assert unplanned == []
+    counts = sorted(len(route) for route in routes.values())
+    assert sum(counts) == len(gaps)
+    assert counts == [1, 2, 2]
+    # Among the drones offered, the nearest still gets it: the first gap,
+    # offered to all three, goes to drone-03.
+    first = Point(coordinate_to_enu(ANCHOR, routes["drone-03"][0].target))
+    nearest_gap = min(range(len(gaps)), key=lambda index: gaps[index].distance(first))
+    assert nearest_gap == 0

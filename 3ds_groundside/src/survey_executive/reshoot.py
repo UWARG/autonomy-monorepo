@@ -30,9 +30,12 @@ def plan_reshoot(
     fly them. Each gap is planned over its outer edge: gnc rejects holes, and
     reshooting a small already-covered island inside a gap costs little.
 
-    Each drone starts a gap where its route so far ends, or at its last
-    known position before its first gap. A gap the planner rejects is
-    returned in the second list instead of failing the whole round.
+    Each gap is offered only to the drones with the fewest reshoot photos
+    planned so far, so small gaps near one drone don't all go to it; drones
+    tied on that share the gap as the planner sees fit. Each drone starts a
+    gap where its route so far ends, or at its last known position before
+    its first gap. A gap the planner rejects is returned in the second list
+    instead of failing the whole round.
     """
 
     if round_index < 1:
@@ -49,7 +52,14 @@ def plan_reshoot(
         try:
             if not drones:
                 raise PlanningError("no drones left")
-            planned = plan_waypoints(request, dict(starts), _gap_boundary(gap, anchor))
+            fewest = min(len(route) for route in routes.values())
+            # In ``starts`` order, so ties keep the planner's usual order.
+            offered = {
+                drone_id: start
+                for drone_id, start in starts.items()
+                if len(routes[drone_id]) == fewest
+            }
+            planned = plan_waypoints(request, offered, _gap_boundary(gap, anchor))
         except PlanningError:
             unplanned.append(gap)
             continue
