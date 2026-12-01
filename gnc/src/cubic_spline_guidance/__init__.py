@@ -1,4 +1,4 @@
-"""Smooth viewpoint guidance and real-time tracking."""
+"""Cubic spline viewpoint guidance and real-time tracking."""
 
 from .models import (
     CapturePoint,

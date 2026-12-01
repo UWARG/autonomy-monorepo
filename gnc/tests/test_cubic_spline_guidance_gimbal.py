@@ -2,8 +2,8 @@ import math
 
 import pytest
 
-from guidance import GimbalModel, GimbalState
-from guidance.gimbal import (
+from cubic_spline_guidance import GimbalModel, GimbalState
+from cubic_spline_guidance.gimbal import (
     earth_angles,
     earth_to_body,
     is_settled,

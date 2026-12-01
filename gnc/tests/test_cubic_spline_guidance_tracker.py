@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from guidance import (
+from cubic_spline_guidance import (
     GimbalModel,
     GimbalState,
     GuidanceLimits,
@@ -12,7 +12,7 @@ from guidance import (
     Viewpoint,
     build_reference,
 )
-from guidance.gimbal import earth_to_body
+from cubic_spline_guidance.gimbal import earth_to_body
 
 
 def build_line(capture: bool = False):

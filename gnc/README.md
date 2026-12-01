@@ -114,17 +114,18 @@ with an empty list for a drone without a pass. Invalid requests return
   turn arc) and is configurable via `ScanRequest.turn_penalty_m`.
 - **Spherical Earth model.** Local east/north projection uses the IUGG mean
   Earth radius; accurate to sub-meter over scan-scale regions.
-## Viewpoint guidance
 
-`guidance` builds a smooth reference path through an ordered viewpoint sequence and
-tracks it at control rate. The reference is a clamped cubic spline with continuous
-acceleration. A forward/backward speed profile enforces velocity and acceleration
-limits and lowers the speed around capture viewpoints. The tracker combines reference
-velocity and acceleration with position feedback, and reports when a measured gimbal
-has settled for a capture.
+## Cubic spline guidance
+
+`cubic_spline_guidance` builds a smooth reference path through an ordered viewpoint
+sequence and tracks it at control rate. The reference is a clamped cubic spline with
+continuous acceleration. A forward/backward speed profile enforces velocity and
+acceleration limits and lowers the speed around capture viewpoints. The tracker
+combines reference velocity and acceleration with position feedback, and reports when
+a measured gimbal has settled for a capture.
 
 ```python
-from guidance import (
+from cubic_spline_guidance import (
     GimbalModel,
     GimbalState,
     GuidanceLimits,
@@ -187,8 +188,6 @@ and advances to the next capture. `COMPLETE` is reported near the final viewpoin
 
 ### Limitations
 
-- The module is numeric only. It does not publish ROS messages, call MAVROS, or
-  control a camera.
 - The gimbal is modelled as a three-axis yaw/pitch/roll mount. Roll is commanded
   level. Converting earth-frame commands to the body-frame settle check assumes a
   level airframe; aircraft roll and pitch rates are not modelled.

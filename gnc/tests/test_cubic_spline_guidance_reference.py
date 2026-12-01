@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from guidance import GuidanceLimits, ReferenceTrajectory, Viewpoint, build_reference
+from cubic_spline_guidance import GuidanceLimits, ReferenceTrajectory, Viewpoint, build_reference
 
 
 def straight_reference() -> ReferenceTrajectory:
