@@ -4,7 +4,8 @@ Runs a whole 3DS survey, from a boundary polygon to a covered map
 ([#278](https://github.com/UWARG/autonomy-monorepo/issues/278)). It plans
 the area with gnc's `plan_swarm_orthomosaic`, flies each drone's route in
 order, tracks which ground the photos actually cover, reshoots the gaps, and
-hands a dropped drone's unflown setpoints to the drones still flying.
+hands the queued setpoints of a drone that drops out or gets stuck to the
+drones still flying.
 
 ## Usage
 
@@ -71,6 +72,8 @@ PLANNING -> SURVEYING -> RESHOOTING -> ... -> COMPLETE
     `fully_covered` false and the gaps counted in progress.
 - If no drone is left, the survey waits until one comes back or the operator
   aborts.
+- A setpoint held by a dropped or quarantined drone doesn't keep the round
+  open. If it is never flown, its missing photo shows up as a gap.
 
 ## How it works
 
@@ -80,8 +83,8 @@ PLANNING -> SURVEYING -> RESHOOTING -> ... -> COMPLETE
 | `planning.py` | Planner setpoints to ordered `Mission`s with stable `task_id`s (`<survey>-<run>-r<round>-<drone>-<index>`, where `<run>` is random per executive so a rerun never reuses an ID) and a yaw along the pass |
 | `footprint.py` | Photo footprint on flat ground from position, roll, pitch, yaw and camera |
 | `coverage.py` | `CoverageMap`: union of accepted footprints, rejected photos excluded, gaps |
-| `reshoot.py` | Plans every gap with the orthomosaic planner for the next round |
-| `dispatch.py` | `RouteDispatcher`: per-drone queues and dropout handling |
+| `reshoot.py` | Plans every gap with the orthomosaic planner for the next round, each gap to the drones with the least reshoot work so far |
+| `dispatch.py` | `RouteDispatcher`: per-drone queues, dropout and quarantine |
 | `redistribute.py` | Splits a dropped drone's setpoints among the drones still flying |
 | `executive.py` | `SurveyExecutive` (state machine) and `SurveyRunner` (thread) |
 | `progress.py` | `SurveyState` and `SurveyProgress` |
@@ -95,14 +98,30 @@ command the drone never reports (for example one it turned down while
 `MOVING`) is resent unchanged every `ack_timeout_s`. A send that returns
 false, times out or loses the connection is retried the same way; the
 setpoint stays in flight, since a timed-out send may still have reached the
-drone. Any other error from the send aborts the survey.
+drone. Any other error from the send aborts the survey. The send itself has
+no time limit here; that belongs in the drone manager (#153).
 
-**Dropout.** A drone is dropped when it sends no new state update for
-`dropout_after_s`. Its unflown setpoints, including the one in flight, are
-cut into one in-order chunk per remaining drone, and each chunk goes to the
-drone nearest its start. Chunks are never reversed, since each yaw faces
-the planned direction of flight. A dropped drone that reports again rejoins
-with an empty queue.
+**Dropout and quarantine.** A drone stops getting work when:
+
+- it sends no new state update for `dropout_after_s` (`DROPPED`, "lost link"),
+- it reports its setpoint for `stall_after_s` without getting
+  `stall_progress_m` closer than its best distance so far, or with no
+  position (`QUARANTINED`, "stalled"), or
+- it hasn't reported its setpoint `ack_deadline_s` after the first send, or
+  after losing it (`QUARANTINED`, "no ack").
+
+It keeps the setpoint it was flying, since it may still be heading there
+and another drone sent to the same spot could collide with it. Its queued
+setpoints are cut into one in-order chunk per remaining drone, and each
+chunk goes to the drone nearest its start. Chunks are never reversed, since
+each yaw faces the planned direction of flight.
+
+A drone rejoins only when it reports `ARRIVED` or `IDLE`; fresh telemetry
+while `MOVING` isn't enough. A quarantined drone must also report something
+other than what it was stuck on, so a drone sitting `IDLE` and ignoring
+commands stays out. Arriving on the held setpoint finishes it; otherwise it
+is resent. A reshoot round can still send another drone near a held
+setpoint: the planner doesn't know where held drones are.
 
 **Frames and units.** All coverage maths is in metres east/north of the
 boundary's anchor (`utils/src/coordinates.py`). `ImageMessage` angles are
@@ -120,14 +139,17 @@ assumed to point straight down with the image top toward the nose.
 | `settle_s` | 5.0 | `SurveyExecutive` |
 | `ack_timeout_s` | 3.0 | `SurveyExecutive` |
 | `dropout_after_s` | 10.0 | `SurveyExecutive` |
+| `ack_deadline_s` | 10.0 | `SurveyExecutive` |
+| `stall_after_s`, `stall_progress_m` (assumptions until there are flight logs) | 60.0, 3.0 | `SurveyExecutive` |
 
 ## Tests
 
 Unit tests are in `tests/unit/survey_executive/`. They run the executive
 against a fake fleet with synthetic level photos: a nominal survey, lost and
-rejected photos reshot, a drone dropped partway, round limits, abort from
-each state, and random dropouts over fixed seeds where every setpoint must
-finish exactly once.
+rejected photos reshot, a drone dropped partway, a stuck drone, a drone
+that ignores commands, round limits, abort from each state, and random
+dropouts over fixed seeds where every setpoint finishes exactly once or is
+still held by a drone that is down.
 
 `tests/integration/test_survey_executive.py` flies whole surveys with three
 real mock drones over websockets: a nominal run, a drone killed partway, and

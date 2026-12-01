@@ -1,5 +1,5 @@
 """
-Splits a dropped drone's unflown Missions among the drones still flying.
+Splits a benched drone's queued Missions among the drones still flying.
 """
 
 from __future__ import annotations
