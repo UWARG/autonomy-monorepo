@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from shapely.geometry import Polygon
 
@@ -25,14 +25,16 @@ from .footprint import (
     ground_sample_distance,
     spacings,
 )
-from .models import ScanPlan, ScanRequest
+from .models import DroneSpec, ScanPlan, ScanRequest
 from .sweep import (
+    CapturePass,
     SweepParams,
     SweepResult,
     default_turn_penalty_m,
     path_length,
     sweep_cell,
 )
+
 
 @dataclass(frozen=True)
 class _SurveySweep:
@@ -41,6 +43,7 @@ class _SurveySweep:
     achieved_gsd_m: float
     params: SweepParams
     angle_deg: float
+    turn_penalty_m: float
     cells: list[SweepResult]
     start_swept: tuple[float, float] | None
 
@@ -51,14 +54,75 @@ class _SurveySweep:
         ]
 
 
-def plan_orthomosaic_path(request: ScanRequest) -> ScanPlan:
+def _usable_distance(drone: DroneSpec) -> float | None:
+    if drone.start is not None and not (
+        -90 <= drone.start.lat <= 90 and -180 <= drone.start.lon <= 180
+    ):
+        raise ValueError("invalid drone start")
+    if not 0 <= drone.reserve < 1:
+        raise ValueError("reserve must be in [0, 1)")
+    if drone.max_distance is None:
+        return None
+    if (
+        drone.start is None
+        or not math.isfinite(drone.max_distance)
+        or drone.max_distance <= 0
+    ):
+        raise ValueError(
+            "a flight budget requires a start and a finite positive distance"
+        )
+    return drone.max_distance * (1 - drone.reserve)
+
+
+def _feasible_end(
+    passes: list[CapturePass],
+    first: int,
+    limit: int,
+    home: tuple[float, float] | None,
+    budget: float | None,
+    penalty: float,
+) -> int:
+    """Return the exclusive end of the longest prefix within round-trip range."""
+    if budget is None:
+        return limit
+    if home is None or not math.isfinite(penalty) or penalty < 0:
+        raise ValueError(
+            "budgeted routes require a start and a finite nonnegative turn penalty"
+        )
+    if first == limit:
+        return limit
+    flown = math.dist(home, passes[first].start)
+    for index in range(first, limit):
+        current = passes[index]
+        if index > first:
+            flown += math.dist(passes[index - 1].end, current.start) + penalty
+        flown += current.straight_length_m
+        if flown + math.dist(current.end, home) > budget:
+            return index
+    return limit
+
+
+def plan_orthomosaic_path(
+    request: ScanRequest, drone: DroneSpec | None = None
+) -> ScanPlan:
     """Plans an orthomosaic lawn-mower sweep for ``request.boundary``.
 
     The sweep orientation is chosen by evaluating candidate angles and
     keeping the one with the lowest coverage cost.
+    
+    raises ValueError if the chosen sweep exceeds its usable range.
     """
 
-    survey = _plan_sweep(request)
+    budget = _usable_distance(drone) if drone is not None else None
+    survey = _plan_sweep(
+        replace(request, start=drone.start) if drone is not None else request
+    )
+    if budget is not None:
+        passes = [p for cell in survey.cells for p in cell.capture_passes]
+        if _feasible_end(
+            passes, 0, len(passes), survey.start_swept, budget, survey.turn_penalty_m
+        ) < len(passes):
+            raise ValueError("survey round trip exceeds the drone distance budget")
     capture = [point for cell in survey.cells for point in cell.capture_waypoints]
     path = [point for cell in survey.cells for point in cell.path_waypoints]
     if survey.start_swept is not None and path:
@@ -129,9 +193,12 @@ def _plan_sweep(request: ScanRequest) -> _SurveySweep:
         achieved_gsd_m=max(gsd_x, gsd_y),
         params=params,
         angle_deg=best_angle,
+        turn_penalty_m=turn_penalty,
         cells=best_cells,
         start_swept=(
-            rotate_point(start_point, -math.radians(best_angle)) if start_point is not None else None
+            rotate_point(start_point, -math.radians(best_angle))
+            if start_point is not None
+            else None
         ),
     )
 
@@ -166,7 +233,9 @@ def _evaluate_orientation(
 
     swept = rotate_polygon(polygon, -angle_rad)
     cells = decompose_polygon(swept, HORIZONTAL)
-    start_swept = rotate_point(start_point, -angle_rad) if start_point is not None else None
+    start_swept = (
+        rotate_point(start_point, -angle_rad) if start_point is not None else None
+    )
     sweeps = [sweep_cell(cell, params) for cell in order_cells(cells, start_swept)]
     straight_length = 0.0
     for sweep in sweeps:

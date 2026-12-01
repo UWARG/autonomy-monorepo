@@ -42,6 +42,10 @@ plan.sweep_angle_deg       # chosen sweep orientation
 plan.estimated_path_length_m, plan.estimated_turn_count, plan.photo_count
 ```
 
+Pass an optional `DroneSpec` to `plan_orthomosaic_path(request, drone)` to use its
+start and endurance settings. A round trip exceeding its usable distance raises
+`ValueError`.
+
 ### Multiple drones
 
 ```python
@@ -59,8 +63,13 @@ if setpoints is not None:
 The planner divides one survey into contiguous groups of whole passes. Known
 starts help assign groups by distance to the first or last capture. The planner
 assigns the remaining groups by drone ID. Each ID gets ordered photo setpoints,
-with an empty list for a drone without a pass. Invalid requests return
-`(False, None)`.
+with an empty list for a drone without a pass.
+
+Set `max_distance` for drone and `reserve`; supply a `start` to limit a drone's round trip.
+
+> ie. a 2,000 m budget with `reserve=0.2` allows 1,600 m of travel
+
+Invalid requests return `(False, None)`.
 
 ### What it computes
 
