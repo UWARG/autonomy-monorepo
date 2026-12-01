@@ -64,9 +64,18 @@ class Harness:
     command and sends a photo there, unless ``keep_photo`` says no.
     """
 
-    def __init__(self, **request_overrides: object) -> None:
+    def __init__(
+        self,
+        clusters: bool = False,
+        **request_overrides: object,
+    ) -> None:
         self.fleet = FakeFleet(*DRONES)
         self.rejected: list[tuple[str, str, str]] = []
+        # With ``clusters``, the stitcher's placements: (drone_id, image_id)
+        # -> cluster. ``cluster_of`` picks each kept photo's cluster from its
+        # task ID, or None to leave it unprocessed for now.
+        self.placed: dict[tuple[str, str], int] = {}
+        self.cluster_of: Callable[[str], int | None] = lambda task_id: 0
         self.keep_photo: Callable[[str], bool] = lambda task_id: True
         # Photo image_id from (drone_id, task_id); the task ID by default.
         self.name_photo: Callable[[str, str], str] = lambda drone_id, task_id: task_id
@@ -79,6 +88,7 @@ class Harness:
             make_request(**request_overrides),
             self.fleet,
             stitcher_rejections=lambda: list(self.rejected),
+            stitcher_clusters=(lambda: dict(self.placed)) if clusters else None,
             clock=self.fleet.clock,
             settle_s=SETTLE_S,
             run_id=RUN_ID,
@@ -101,6 +111,9 @@ class Harness:
             photo = photo_at(drone_id, self.name_photo(drone_id, task_id), target, yaw)
             if self.keep_photo(task_id):
                 self.executive.on_photo(photo)
+                cluster = self.cluster_of(task_id)
+                if cluster is not None:
+                    self.placed[(drone_id, photo.image_id)] = cluster
             else:
                 self.held.append(photo)
 
@@ -925,3 +938,33 @@ def test_the_runner_thread_cannot_keep_the_process_alive() -> None:
         assert threads and all(thread.daemon for thread in threads)
     finally:
         runner.stop()
+
+
+def test_nominal_survey_with_stitcher_clusters_completes_fully_covered() -> None:
+    harness = Harness(clusters=True)
+    harness.executive.start()
+    harness.run()
+
+    progress = harness.executive.progress()
+    assert progress.state is SurveyState.COMPLETE
+    assert progress.fully_covered
+    assert progress.round_index == 0
+
+
+def test_photos_the_stitcher_could_not_join_are_reshot() -> None:
+    harness = Harness(clusters=True)
+    # The stitcher accepts drone-01's first 4 photos but can't join them to
+    # the rest: a separate piece of the map.
+    stranded = {f"survey-1-{RUN_ID}-r0-drone-01-{index:03d}" for index in range(4)}
+    harness.cluster_of = lambda task_id: 1 if task_id in stranded else 0
+    harness.executive.start()
+
+    harness.run_until(lambda: harness.executive.state is SurveyState.RESHOOTING)
+    assert harness.executive.progress().gaps_remaining > 0
+    harness.run()
+
+    progress = harness.executive.progress()
+    assert progress.state is SurveyState.COMPLETE
+    assert progress.fully_covered
+    assert progress.round_index == 1
+    assert progress.photos_rejected == 0

@@ -233,3 +233,62 @@ def test_rectangular_gap_keeps_its_exact_corners() -> None:
     coverage = quadrant_map()
     coverage.mark_rejected("ne")
     assert coverage.gaps(0.0)[0].equals(QUADRANTS["ne"])
+
+
+def test_only_the_main_cluster_counts_once_clusters_are_set() -> None:
+    coverage = quadrant_map()
+    coverage.set_clusters({"sw": 0, "se": 0, "nw": 0, "ne": 1})
+
+    assert coverage.covered_fraction() == pytest.approx(0.75)
+    [gap] = coverage.gaps(0.0)
+    assert gap.equals(QUADRANTS["ne"])
+
+
+def test_main_cluster_is_chosen_by_area_not_photo_count() -> None:
+    coverage = CoverageMap(SQUARE_10)
+    coverage.add_photo("sw", QUADRANTS["sw"])
+    # Three overlapping photos that together cover less than "sw" alone.
+    for index, x in enumerate((5.0, 6.0, 7.0)):
+        coverage.add_photo(f"small{index}", box(x, 5.0, x + 2.0, 9.0))
+    coverage.set_clusters({"sw": 4, "small0": 1, "small1": 1, "small2": 1})
+
+    assert coverage.covered_fraction() == pytest.approx(0.25)
+
+
+def test_equal_clusters_pick_the_lowest_number() -> None:
+    coverage = quadrant_map()
+    coverage.set_clusters({"sw": 7, "ne": 2})
+
+    assert coverage.covered().equals(QUADRANTS["ne"])
+
+
+def test_photo_the_stitcher_has_not_placed_does_not_count() -> None:
+    coverage = quadrant_map()
+    coverage.set_clusters({"sw": 0, "se": 0, "nw": 0})
+    assert coverage.covered_fraction() == pytest.approx(0.75)
+
+    coverage.set_clusters({"sw": 0, "se": 0, "nw": 0, "ne": 0})
+    assert coverage.covered_fraction() == pytest.approx(1.0)
+
+
+def test_rejected_photo_does_not_count_even_if_listed_in_a_cluster() -> None:
+    coverage = quadrant_map()
+    coverage.set_clusters(dict.fromkeys(QUADRANTS, 0))
+    coverage.mark_rejected("ne")
+
+    assert coverage.covered_fraction() == pytest.approx(0.75)
+
+
+def test_no_placed_photos_covers_nothing_and_none_counts_all_again() -> None:
+    coverage = quadrant_map()
+    clusters: dict[str, int] = {}
+    coverage.set_clusters(clusters)
+    assert coverage.covered_fraction() == 0.0
+    assert [gap.area for gap in coverage.gaps(0.0)] == [pytest.approx(100.0)]
+
+    # The map keeps its own copy, so changing the caller's dict does nothing.
+    clusters["sw"] = 0
+    assert coverage.covered_fraction() == 0.0
+
+    coverage.set_clusters(None)
+    assert coverage.covered_fraction() == pytest.approx(1.0)

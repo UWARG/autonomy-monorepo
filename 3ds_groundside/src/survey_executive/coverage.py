@@ -4,7 +4,7 @@ Live map of which part of the survey area good photos actually cover.
 
 from __future__ import annotations
 
-from collections.abc import Hashable
+from collections.abc import Hashable, Mapping
 
 from gnc.src.orthomosaic import validate_polygon
 from shapely.geometry import JOIN_STYLE, Polygon
@@ -22,6 +22,12 @@ class CoverageMap:
     """
     Union of accepted photo footprints over the survey boundary.
 
+    Once ``set_clusters`` is given the stitcher's clusters, only accepted
+    photos in the main cluster count: the one covering the most area. Photos
+    the stitcher hasn't placed yet, or placed on a separate piece of the map,
+    leave gaps, because a footprint that overlaps on paper doesn't mean the
+    stitcher could join the photo.
+
     All polygons are in the survey ENU frame (metres east/north of the
     boundary anchor). A rejected photo never counts, even if its footprint
     arrives after the rejection: the stitcher and the photo stream are not
@@ -34,6 +40,8 @@ class CoverageMap:
         # Keyed by any photo ID, e.g. the executive's (drone_id, image_id).
         self._footprints: dict[Hashable, Polygon] = {}
         self._rejected: set[Hashable] = set()
+        # Photo ID -> stitcher cluster, or None to count every accepted photo.
+        self._clusters: dict[Hashable, int] | None = None
         self._covered: BaseGeometry | None = None  # cache, cleared on change
 
     def add_photo(self, image_id: Hashable, footprint: Polygon) -> None:
@@ -55,19 +63,53 @@ class CoverageMap:
             self._rejected.add(image_id)
             self._covered = None
 
+    def set_clusters(self, clusters: Mapping[Hashable, int] | None) -> None:
+        """
+        Sets which stitcher cluster each placed photo is in (see
+        ``ImageStitcher.photo_clusters``). None counts every accepted photo.
+        """
+
+        new = None if clusters is None else dict(clusters)
+        if new != self._clusters:
+            self._clusters = new
+            self._covered = None
+
     def covered(self) -> BaseGeometry:
         """
-        Part of the boundary covered by accepted photos.
+        Part of the boundary covered by accepted photos, only the main
+        cluster's once clusters are set.
         """
 
         if self._covered is None:
-            accepted = [
-                footprint
+            accepted = {
+                image_id: footprint
                 for image_id, footprint in self._footprints.items()
                 if image_id not in self._rejected
-            ]
-            self._covered = unary_union(accepted).intersection(self._boundary)
+            }
+            if self._clusters is None:
+                self._covered = self._clip(accepted.values())
+            else:
+                self._covered = self._main_cluster(accepted)
         return self._covered
+
+    def _main_cluster(self, accepted: dict[Hashable, Polygon]) -> BaseGeometry:
+        by_cluster: dict[int, list[Polygon]] = {}
+        for image_id, footprint in accepted.items():
+            cluster = self._clusters.get(image_id)
+            if cluster is not None:
+                by_cluster.setdefault(cluster, []).append(footprint)
+        if not by_cluster:
+            return Polygon()
+        # By area, not photo count: a reshoot cluster can hold more photos
+        # than the piece it fills in. Ties go to the lowest number.
+        pieces = [
+            (self._clip(footprints), cluster)
+            for cluster, footprints in by_cluster.items()
+        ]
+        return max(pieces, key=lambda piece: (piece[0].area, -piece[1]))[0]
+
+    def _clip(self, footprints) -> BaseGeometry:
+        return unary_union(list(footprints)).intersection(self._boundary)
 
     def covered_fraction(self) -> float:
         """

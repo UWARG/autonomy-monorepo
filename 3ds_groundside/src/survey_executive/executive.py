@@ -12,7 +12,7 @@ import math
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 
 import numpy as np
@@ -53,6 +53,8 @@ DEFAULT_SETTLE_S = 5.0
 
 # (drone_id, image_id, reason), the shape of ``ImageStitcher.rejections``.
 Rejection = tuple[str, str, str]
+# (drone_id, image_id) -> cluster, the shape of ``ImageStitcher.photo_clusters()``.
+PhotoClusters = Mapping[tuple[str, str], int]
 
 # Queued photos keep only their metadata: coverage never reads the pixels.
 _NO_PIXELS = np.empty((0, 0, 3), dtype=np.uint8)
@@ -69,7 +71,11 @@ class SurveyExecutive:
 
     ``stitcher_rejections`` returns every photo the stitcher has rejected so
     far (e.g. ``lambda: stitcher.rejections``); those photos never count as
-    coverage. Feeding photos to the stitcher is the caller's job.
+    coverage. ``stitcher_clusters`` (e.g. ``stitcher.photo_clusters``) says
+    where the stitcher placed each photo; when given, only photos in the
+    cluster covering the most area count, so photos the stitcher couldn't
+    join to the main map are reshot. Without it every accepted photo counts.
+    Feeding photos to the stitcher is the caller's job.
 
     ``tick`` does all the work and is meant to run on one thread (see
     ``SurveyRunner``). ``on_photo`` may be called from any thread; the other
@@ -97,6 +103,7 @@ class SurveyExecutive:
         request: SurveyRequest,
         manager: DroneManagerLike,
         stitcher_rejections: Callable[[], Iterable[Rejection]] = _no_rejections,
+        stitcher_clusters: Callable[[], PhotoClusters] | None = None,
         clock: Callable[[], float] = time.monotonic,
         settle_s: float = DEFAULT_SETTLE_S,
         ack_timeout_s: float = DEFAULT_ACK_TIMEOUT_S,
@@ -114,6 +121,7 @@ class SurveyExecutive:
         self._request = request
         self._manager = manager
         self._stitcher_rejections = stitcher_rejections
+        self._stitcher_clusters = stitcher_clusters
         self._clock = clock
         self._settle_s = settle_s
         self._dispatcher = RouteDispatcher(
@@ -146,6 +154,8 @@ class SurveyExecutive:
         # names, and two drones can use the same ones.
         self._received_keys: set[tuple[str, str]] = set()
         self._rejected_keys: set[tuple[str, str]] = set()
+        # Latest read of stitcher_clusters; stays empty without one.
+        self._placed: dict[tuple[str, str], int] = {}
         self._gaps_remaining: int | None = None
         self._gaps_unplanned = 0
         self._fully_covered = False
@@ -215,8 +225,7 @@ class SurveyExecutive:
         with self._lock:
             if self._state not in (SurveyState.SURVEYING, SurveyState.RESHOOTING):
                 return
-            self._take_photos()
-            self._take_rejections()
+            self._take_stitcher_results()
             self._dispatcher.tick()
             if not self._dispatcher.is_done():
                 self._round_done_at = None
@@ -226,8 +235,7 @@ class SurveyExecutive:
                 self._round_done_at = now
             if now - self._round_done_at >= self._settle_s:
                 # Anything that arrived during this tick still counts.
-                self._take_photos()
-                self._take_rejections()
+                self._take_stitcher_results()
                 self._finish_round()
 
     def abort(self, reason: str = "operator abort") -> None:
@@ -347,6 +355,18 @@ class SurveyExecutive:
                 logger.info("photo %s covers no ground", key)
                 continue
             self._coverage.add_photo(key, footprint)
+
+    def _take_stitcher_results(self) -> None:
+        self._take_photos()
+        self._take_rejections()
+        self._take_clusters()
+
+    def _take_clusters(self) -> None:
+        assert self._coverage is not None
+        if self._stitcher_clusters is None:
+            return
+        self._placed = dict(self._stitcher_clusters())
+        self._coverage.set_clusters(self._placed)
 
     def _take_rejections(self) -> None:
         assert self._coverage is not None
