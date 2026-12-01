@@ -11,6 +11,7 @@ import logging
 import math
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterable
 
 from shapely.geometry import Polygon
@@ -75,6 +76,9 @@ class SurveyExecutive:
     way the stitcher names them, so a photo with no ``image_id`` never
     counts as coverage. Photos sent before ``start`` or after the end are
     dropped.
+
+    Task IDs carry ``run_id`` (random unless given), so a rerun of the same
+    survey never matches a drone still reporting a task from an earlier run.
     """
 
     def __init__(
@@ -86,9 +90,13 @@ class SurveyExecutive:
         settle_s: float = DEFAULT_SETTLE_S,
         ack_timeout_s: float = DEFAULT_ACK_TIMEOUT_S,
         dropout_after_s: float = DEFAULT_DROPOUT_AFTER_S,
+        run_id: str | None = None,
     ) -> None:
         if not (math.isfinite(settle_s) and settle_s >= 0.0):
             raise ValueError("settle_s must be non-negative and finite")
+        if run_id is not None and not run_id.strip():
+            raise ValueError("run_id must not be blank")
+        self._run_id = uuid.uuid4().hex[:8] if run_id is None else run_id
         self._request = request
         self._manager = manager
         self._stitcher_rejections = stitcher_rejections
@@ -122,6 +130,10 @@ class SurveyExecutive:
         self._fully_covered = False
 
     @property
+    def run_id(self) -> str:
+        return self._run_id
+
+    @property
     def state(self) -> SurveyState:
         with self._lock:
             return self._state
@@ -145,7 +157,9 @@ class SurveyExecutive:
                 self._coverage = CoverageMap(
                     Polygon(boundary_to_enu(self._anchor, self._request.boundary))
                 )
-                routes = plan_routes(self._request, drones, round_index=0)
+                routes = plan_routes(
+                    self._request, drones, round_index=0, run_id=self._run_id
+                )
             except (ValueError, PlanningError) as error:
                 self._abort_locked(f"refused to start: {error}")
                 raise
@@ -340,7 +354,7 @@ class SurveyExecutive:
             return  # wait for a drone to come back, or for an abort
         next_round = self._round_index + 1
         routes, unplanned = plan_reshoot(
-            self._request, gaps, self._anchor, drones, next_round
+            self._request, gaps, self._anchor, drones, next_round, run_id=self._run_id
         )
         self._gaps_unplanned = len(unplanned)
         if unplanned:

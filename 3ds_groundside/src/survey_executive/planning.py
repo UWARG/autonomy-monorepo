@@ -50,6 +50,7 @@ def plan_routes(
     drones: list[DroneState],
     round_index: int,
     boundary: list[Coordinate] | None = None,
+    run_id: str | None = None,
 ) -> dict[str, list[Mission]]:
     """
     Plans one round and returns each drone's Missions in flying order.
@@ -57,6 +58,7 @@ def plan_routes(
     ``boundary`` replaces the request's boundary, which is how reshoot rounds
     plan a gap. Drones start from their last known position when they have
     one. Every drone gets an entry, empty if the planner gave it no passes.
+    ``run_id`` goes into every task ID after the survey ID (see ``id_prefix``).
 
     Yaw is radians clockwise from north, facing along the survey pass.
 
@@ -77,7 +79,18 @@ def plan_routes(
         raise PlanningError(
             f"planner rejected round {round_index} of survey {request.survey_id!r}"
         ) from None
-    return to_missions(request.survey_id, round_index, waypoints)
+    return to_missions(id_prefix(request.survey_id, run_id), round_index, waypoints)
+
+
+def id_prefix(survey_id: str, run_id: str | None) -> str:
+    """
+    Start of every task ID in one run of a survey.
+
+    A drone keeps reporting ARRIVED on its last task, so a rerun of the same
+    survey needs its own IDs or that old report would finish a new setpoint.
+    """
+
+    return survey_id if run_id is None else f"{survey_id}-{run_id}"
 
 
 def plan_waypoints(

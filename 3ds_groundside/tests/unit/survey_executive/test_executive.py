@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 from collections.abc import Callable
 
@@ -27,6 +28,7 @@ from tests.unit.survey_executive.factories import RECTANGLE, make_request
 from tests.unit.survey_executive.fakes import FakeFleet
 
 SETTLE_S = 3.0
+RUN_ID = "run1"
 DRONES = ("drone-01", "drone-02")
 
 
@@ -73,6 +75,7 @@ class Harness:
             stitcher_rejections=lambda: list(self.rejected),
             clock=self.fleet.clock,
             settle_s=SETTLE_S,
+            run_id=RUN_ID,
         )
 
     def step(self) -> None:
@@ -112,7 +115,7 @@ def drop_first_photos(harness: Harness, count: int) -> None:
     Loses drone-01's first ``count`` round-0 photos: a strip of the area.
     """
 
-    lost = {f"survey-1-r0-drone-01-{index:03d}" for index in range(count)}
+    lost = {f"survey-1-{RUN_ID}-r0-drone-01-{index:03d}" for index in range(count)}
     harness.keep_photo = lambda task_id: task_id not in lost
 
 
@@ -158,7 +161,7 @@ def test_lost_photos_are_reshot_then_complete() -> None:
 def test_rejected_photos_do_not_count_and_are_reshot() -> None:
     harness = Harness()
     # The same strip drop_first_photos loses, so the rejections leave a gap.
-    rejected = {f"survey-1-r0-drone-01-{index:03d}" for index in range(4)}
+    rejected = {f"survey-1-{RUN_ID}-r0-drone-01-{index:03d}" for index in range(4)}
 
     def reject(task_id: str) -> bool:
         if task_id in rejected:
@@ -392,7 +395,7 @@ def test_rejection_arriving_on_the_settle_deadline_tick_still_counts() -> None:
         == progress.missions_total
     )
     deadline = harness.fleet.clock() + SETTLE_S
-    rejected = [f"survey-1-r0-drone-01-{index:03d}" for index in range(4)]
+    rejected = [f"survey-1-{RUN_ID}-r0-drone-01-{index:03d}" for index in range(4)]
     read_drones = harness.fleet.get_all_drones
 
     def rejections_arrive_during_the_poll() -> dict[str, DroneState]:
@@ -689,7 +692,7 @@ def test_reshoot_rounds_stop_exactly_at_the_limit(max_rounds: int) -> None:
     assert progress.state is SurveyState.COMPLETE
     assert not progress.fully_covered
     assert progress.round_index == max_rounds
-    flown = {int(task_id.split("-r")[1].split("-")[0]) for task_id in harness.sent_ids()}
+    flown = {int(re.search(r"-r(\d+)-", task_id)[1]) for task_id in harness.sent_ids()}
     assert flown == set(range(max_rounds + 1))
 
 
@@ -698,7 +701,7 @@ def test_reshoot_the_planner_refuses_does_not_count_as_a_round(
 ) -> None:
     import src.survey_executive.executive as executive_module
 
-    def refuse(request, gaps, anchor, drones, round_index):  # type: ignore[no-untyped-def]
+    def refuse(request, gaps, anchor, drones, round_index, run_id):  # type: ignore[no-untyped-def]
         return {drone.drone_id: [] for drone in drones}, list(gaps)
 
     monkeypatch.setattr(executive_module, "plan_reshoot", refuse)
@@ -757,3 +760,42 @@ def test_photos_without_an_id_each_count() -> None:
     harness.executive.tick()
 
     assert harness.executive.progress().photos_received == 2
+
+
+def test_task_ids_carry_a_run_id_that_differs_between_runs() -> None:
+    fleet = FakeFleet(*DRONES)
+    first = SurveyExecutive(make_request(), fleet, clock=fleet.clock)
+    second = SurveyExecutive(make_request(), fleet, clock=fleet.clock)
+
+    first.start()
+    first.tick()
+
+    assert first.run_id != second.run_id
+    assert fleet.sent
+    assert all(
+        task_id.startswith(f"survey-1-{first.run_id}-r0-") for _, task_id in fleet.sent
+    )
+
+
+def test_a_rerun_does_not_finish_a_setpoint_from_an_old_arrived_report() -> None:
+    fleet = FakeFleet(*DRONES)
+    old = SurveyExecutive(make_request(), fleet, clock=fleet.clock, run_id="old")
+    old.start()
+    old.tick()
+    # Every drone reached its first setpoint and stays ARRIVED on it.
+    for drone_id, (task_id, _, _) in fleet.commands.items():
+        fleet.fly(drone_id, task_id)
+    old.abort()
+
+    rerun = SurveyExecutive(make_request(), fleet, clock=fleet.clock, run_id="new")
+    rerun.start()
+    for _ in range(3):
+        fleet.clock.advance(1.0)
+        rerun.tick()
+
+    assert rerun.progress().missions_done == 0
+
+
+def test_a_blank_run_id_is_refused() -> None:
+    with pytest.raises(ValueError, match="run_id"):
+        SurveyExecutive(make_request(), FakeFleet(), run_id=" ")

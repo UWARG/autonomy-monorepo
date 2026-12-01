@@ -77,7 +77,7 @@ PLANNING -> SURVEYING -> RESHOOTING -> ... -> COMPLETE
 | Module | Does |
 |---|---|
 | `request.py` | `SurveyRequest` and `validate_request` |
-| `planning.py` | Planner setpoints to ordered `Mission`s with stable `task_id`s (`<survey>-r<round>-<drone>-<index>`) and a yaw along the pass |
+| `planning.py` | Planner setpoints to ordered `Mission`s with stable `task_id`s (`<survey>-<run>-r<round>-<drone>-<index>`, where `<run>` is random per executive so a rerun never reuses an ID) and a yaw along the pass |
 | `footprint.py` | Photo footprint on flat ground from position, roll, pitch, yaw and camera |
 | `coverage.py` | `CoverageMap`: union of accepted footprints, rejected photos excluded, gaps |
 | `reshoot.py` | Plans every gap with the orthomosaic planner for the next round |

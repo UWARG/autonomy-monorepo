@@ -33,8 +33,8 @@ DROPOUT_AFTER_S = 1.0
 TICK_HZ = 50.0
 SURVEY_TIMEOUT_S = 30.0
 
-# survey-1-r<round>-<planned drone>-<index>
-TASK_ID = re.compile(r"^survey-1-r(\d+)-(drone-\d+)-(\d{3})$")
+# survey-1-<run>-r<round>-<planned drone>-<index>
+TASK_ID = re.compile(r"^survey-1-[0-9a-f]{8}-r(\d+)-(drone-\d+)-(\d{3})$")
 
 
 class StubStitcher:

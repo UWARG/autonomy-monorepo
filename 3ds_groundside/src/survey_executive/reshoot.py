@@ -11,7 +11,7 @@ from utils.src.types import Coordinate
 from src.drone_task_scheduler.mission import Mission
 from src.groundside_manager.groundside_manager import DroneState
 
-from .planning import PlanningError, Waypoint, plan_waypoints, to_missions
+from .planning import PlanningError, Waypoint, id_prefix, plan_waypoints, to_missions
 from .request import SurveyRequest
 
 
@@ -21,6 +21,7 @@ def plan_reshoot(
     anchor: Coordinate,
     drones: list[DroneState],
     round_index: int,
+    run_id: str | None = None,
 ) -> tuple[dict[str, list[Mission]], list[Polygon]]:
     """
     Plans every gap with the given drones; returns (routes, unplanned gaps).
@@ -57,7 +58,7 @@ def plan_reshoot(
             if waypoints:
                 starts[drone_id] = waypoints[-1][0]
 
-    return to_missions(request.survey_id, round_index, routes), unplanned
+    return to_missions(id_prefix(request.survey_id, run_id), round_index, routes), unplanned
 
 
 def _gap_boundary(gap: Polygon, anchor: Coordinate) -> list[Coordinate]:
