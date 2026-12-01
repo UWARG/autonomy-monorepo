@@ -386,7 +386,7 @@ class RouteDispatcher:
         logger.info("%s is %s again, rejoining", drone_id, state.mission_state.name)
         del self._benched[drone_id]
         self._benched_report.pop(drone_id, None)
-        flight = self._flights.get(drone_id)
+        flight = self._flights.pop(drone_id, None)
         if flight is None:
             return None
         mission = flight.mission
@@ -394,13 +394,11 @@ class RouteDispatcher:
             state.mission_state is MissionState.ARRIVED
             and state.active_task_id == mission.task_id
         ):
-            del self._flights[drone_id]
             return mission.task_id
         if flight.stale:
             logger.info(
                 "%s: not resending %s, its round is over", drone_id, mission.task_id
             )
-            del self._flights[drone_id]
             return None
         # Fly the held Mission after all, as if it were sent for the first time.
         now = self._clock()

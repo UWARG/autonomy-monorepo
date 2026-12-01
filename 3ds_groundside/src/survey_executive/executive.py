@@ -95,8 +95,9 @@ class SurveyExecutive:
     If gaps remain after ``max_reshoot_rounds``, the survey still ends
     COMPLETE, with ``fully_covered`` False and the gaps counted in progress.
     If no drone is left, it waits until one rejoins or the operator aborts.
-    A drone that drops out, stalls or never takes its task keeps the leg it was flying, so no
-    other drone is sent there in that round (see ``RouteDispatcher``).
+    A drone that drops out, stalls or never takes its task keeps the leg it
+    was flying, so no other drone is sent there in that round (see
+    ``RouteDispatcher``).
 
     Photos are matched to stitcher rejections by (drone_id, image_id), the
     way the stitcher names them, so a photo with no ``image_id`` never

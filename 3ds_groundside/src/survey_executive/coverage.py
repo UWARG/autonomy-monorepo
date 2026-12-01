@@ -4,7 +4,7 @@ Live map of which part of the survey area good photos actually cover.
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Mapping
+from collections.abc import Hashable, Iterable, Mapping
 
 from gnc.src.orthomosaic import validate_polygon
 from shapely.geometry import JOIN_STYLE, Polygon
@@ -108,7 +108,7 @@ class CoverageMap:
         ]
         return max(pieces, key=lambda piece: (piece[0].area, -piece[1]))[0]
 
-    def _clip(self, footprints) -> BaseGeometry:
+    def _clip(self, footprints: Iterable[Polygon]) -> BaseGeometry:
         return unary_union(list(footprints)).intersection(self._boundary)
 
     def covered_fraction(self) -> float:
