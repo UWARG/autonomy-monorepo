@@ -5,25 +5,34 @@
 //   Session recording / replay (12)
 //
 // Survey view grid (lg): Capture (7)   Survey report (5)
+//
+// Replay view grid (lg): Replay controls (12)
+//                        Map (8, two rows)   Mission, read-only (4)
+//                                            Log (4)
+// The replay view reads a recorded bag, never ROS. The header and the other views stay live.
 
 import { useState } from 'react';
 import useAeacTraffic from './hooks/useAeacTraffic';
 import useLink, { type LinkState } from './hooks/useLink';
 import useMissionStatus, { type MissionStatusState } from './hooks/useMissionStatus';
+import useReplaySession from './hooks/useReplaySession';
+import { TelemetrySourceContext } from './telemetry/TelemetrySource';
 import CaptureWidget from './widgets/CaptureWidget';
 import ConnectionWidget from './widgets/ConnectionWidget';
 import MissionWidget from './widgets/MissionWidget';
+import ReplayControls from './widgets/ReplayControls';
 import SessionWidget from './widgets/SessionWidget';
 import SurveyWidget from './widgets/SurveyWidget';
 import LogWidget from './widgets/LogWidget';
 import MapWidget from './widgets/MapWidget';
 import HeaderStatus from './widgets/Header';
 
-type View = 'flight' | 'survey';
+type View = 'flight' | 'survey' | 'replay';
 
 const VIEWS: { id: View; label: string }[] = [
   { id: 'flight', label: 'Flight' },
   { id: 'survey', label: 'Survey' },
+  { id: 'replay', label: 'Replay' },
 ];
 
 function FlightView({ link, mission }: { link: LinkState; mission: MissionStatusState }) {
@@ -67,6 +76,48 @@ function SurveyView({ active }: { active: boolean }) {
   );
 }
 
+/**
+ * Only ever rendered inside the replay provider, so these hooks read the
+ * recording (or nothing) and never fall back to the live link.
+ */
+function ReplayContent() {
+  const mission = useMissionStatus();
+
+  return (
+    <>
+      <div className="col-span-12 h-[640px] min-h-0 lg:col-span-8 lg:col-start-1 lg:row-span-2 lg:row-start-2 lg:h-auto">
+        <MapWidget />
+      </div>
+      <div className="col-span-12 min-h-0 lg:col-span-4 lg:col-start-9 lg:row-start-2">
+        <MissionWidget mission={mission} linked={false} readOnly />
+      </div>
+      <div className="col-span-12 h-[260px] min-h-0 lg:col-span-4 lg:col-start-9 lg:row-start-3 lg:h-auto">
+        <LogWidget />
+      </div>
+    </>
+  );
+}
+
+function ReplayView() {
+  const replay = useReplaySession();
+
+  return (
+    <main
+      className="mx-auto grid w-full max-w-[1400px] grid-cols-12 gap-4 px-5 py-4
+                 lg:min-h-0 lg:flex-1 lg:overflow-y-auto
+                 lg:[grid-template-rows:auto_auto_minmax(160px,1fr)]"
+    >
+      <div className="col-span-12">
+        <ReplayControls replay={replay} />
+      </div>
+      <TelemetrySourceContext.Provider value={replay.source}>
+        {/* A new key (new bag, or restart) remounts the widgets, so trails and logs start empty. */}
+        <ReplayContent key={replay.contentKey} />
+      </TelemetrySourceContext.Provider>
+    </main>
+  );
+}
+
 export default function App() {
   const [view, setView] = useState<View>('flight');
   const link = useLink();
@@ -103,6 +154,9 @@ export default function App() {
       </div>
       <div className={view === 'survey' ? 'contents' : 'hidden'}>
         <SurveyView active={view === 'survey'} />
+      </div>
+      <div className={view === 'replay' ? 'contents' : 'hidden'}>
+        <ReplayView />
       </div>
     </div>
   );
