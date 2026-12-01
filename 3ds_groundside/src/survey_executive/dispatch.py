@@ -132,10 +132,11 @@ class RouteDispatcher:
     quarantined (not dropped) drone must also report a state or task other
     than the one it was benched on, so a drone stuck IDLE stays out. ARRIVED
     on the held Mission finishes it; otherwise the held Mission is resent,
-    unless a later round was loaded while it was held: that round's reshoot
-    may already send another drone to the same setpoint, so the held
-    Mission is dropped instead. A rejoined drone gets only Missions still
-    in the pool.
+    unless the drone stalled on it (it would likely stall again and hold
+    the round open in a loop) or a later round was loaded while it was
+    held (that round's reshoot may already send another drone to the same
+    setpoint). Then the held Mission is dropped and left as a gap. A
+    rejoined drone gets only Missions still in the pool.
 
     A drone counts as reporting on a tick where it is connected and its
     ``last_update_timestamp`` has changed since the last tick. Only the
@@ -384,7 +385,7 @@ class RouteDispatcher:
         """
 
         logger.info("%s is %s again, rejoining", drone_id, state.mission_state.name)
-        del self._benched[drone_id]
+        reason = self._benched.pop(drone_id)
         self._benched_report.pop(drone_id, None)
         flight = self._flights.pop(drone_id, None)
         if flight is None:
@@ -395,9 +396,14 @@ class RouteDispatcher:
             and state.active_task_id == mission.task_id
         ):
             return mission.task_id
-        if flight.stale:
+        # A drone that stalled on this leg would likely stall again, and
+        # every retry holds the round open another stall_after_s.
+        if flight.stale or reason is BenchReason.STALLED:
             logger.info(
-                "%s: not resending %s, its round is over", drone_id, mission.task_id
+                "%s: not resending %s (%s), leaving it as a gap",
+                drone_id,
+                mission.task_id,
+                "round over" if flight.stale else "stalled on it",
             )
             return None
         # Fly the held Mission after all, as if it were sent for the first time.

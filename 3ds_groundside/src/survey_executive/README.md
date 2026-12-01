@@ -123,8 +123,11 @@ A drone rejoins only when it reports `ARRIVED` or `IDLE`; fresh telemetry
 while `MOVING` isn't enough. A quarantined drone must also report something
 other than what it was stuck on, so a drone sitting `IDLE` and ignoring
 commands stays out. Arriving on the held setpoint finishes it; otherwise it
-is resent. A reshoot round can still send another drone near a held
-setpoint: the planner doesn't know where held drones are.
+is resent, except when the drone stalled on it (it would likely stall again
+and hold the round open) or its round is already over (the reshoot may have
+sent another drone there). Then it is left as a gap. A reshoot round can
+still send another drone near a held setpoint: the planner doesn't know
+where held drones are.
 
 **Coverage.** A photo counts only if the stitcher placed it in the main
 cluster: the piece of the map covering the most area (ties go to the lowest

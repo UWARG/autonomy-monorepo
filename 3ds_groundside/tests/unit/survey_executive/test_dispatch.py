@@ -950,25 +950,44 @@ def test_quarantined_drone_arriving_on_its_leg_finishes_it_and_rejoins() -> None
     assert fleet.sent[-1] == ("a", "s-r0-a-001")
 
 
-def test_quarantined_drone_reporting_idle_flies_its_held_leg_again() -> None:
-    fleet = FakeFleet("a")
+def test_stalled_drone_reporting_idle_rejoins_without_its_held_leg() -> None:
+    fleet = FakeFleet("a", "b")
     dispatcher = make_dispatcher(fleet)
-    dispatcher.load({"a": route("a", 1)})
+    dispatcher.load({"a": route("a", 2), "b": []})
     mission = start_leg(fleet, dispatcher, 50.0)
     fleet.clock.advance(STALL_S)
     dispatcher.tick()
 
     fleet.clock.advance(1.0)
-    fleet.report("a", MissionState.IDLE, None)
+    fleet.report("a", MissionState.IDLE, None)  # e.g. the autopilot gave up
     dispatcher.tick()
 
     assert dispatcher.benched() == {}
-    assert fleet.sent == [("a", mission.task_id), ("a", mission.task_id)]
-    # Fresh timers: not quarantined again straight away.
-    fleet.report("a", MissionState.MOVING, mission.task_id)
-    fleet.clock.advance(STALL_S - 1.0)
-    dispatcher.tick()
-    assert dispatcher.benched() == {}
+    assert fleet.sent.count(("a", mission.task_id)) == 1
+    assert mission.task_id not in ids(dispatcher.remaining("a"))
+    assert mission.task_id not in ids(dispatcher.remaining("b"))
+
+
+def test_unreachable_leg_does_not_hold_the_round_open_in_a_loop() -> None:
+    fleet = FakeFleet("a")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1)})
+    mission = start_leg(fleet, dispatcher, 50.0)
+
+    # The drone takes any command, never gets closer, and goes IDLE once
+    # benched: before the fix it got the leg back every time.
+    for _ in range(3):
+        fleet.clock.advance(STALL_S)
+        dispatcher.tick()
+        fleet.clock.advance(1.0)
+        fleet.report("a", MissionState.IDLE, None)
+        dispatcher.tick()
+        if dispatcher.in_flight("a") is not None:
+            fleet.report("a", MissionState.MOVING, mission.task_id)
+            dispatcher.tick()
+
+    assert dispatcher.is_done()
+    assert fleet.sent == [("a", mission.task_id)]
 
 
 DEADLINE_S = 10.0
