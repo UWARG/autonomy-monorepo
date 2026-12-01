@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol
 
+from utils.src.coordinates import coordinate_to_enu
 from utils.src.types import Coordinate
 
 from src.drone_task_scheduler.mission import Mission
@@ -31,6 +32,12 @@ logger = logging.getLogger(__name__)
 DEFAULT_ACK_TIMEOUT_S = 3.0
 # Long enough that a short websocket reconnect doesn't reshuffle routes.
 DEFAULT_DROPOUT_AFTER_S = 10.0
+# A drone on our task must get this much closer to its setpoint within
+# DEFAULT_STALL_AFTER_S. Both are assumptions until we have flight logs: 3 m
+# sits above hover jitter for standard (non-RTK) GPS, and measuring against
+# the best distance so far means jitter never counts as progress.
+DEFAULT_STALL_PROGRESS_M = 3.0
+DEFAULT_STALL_AFTER_S = 60.0
 
 # Send errors worth retrying: the link timed out or dropped. Until Python 3.11
 # the asyncio and concurrent.futures timeouts are not the built-in one, and a
@@ -54,6 +61,7 @@ class BenchReason(Enum):
     """
 
     LOST_LINK = "lost link"  # no state update for dropout_after_s
+    STALLED = "stalled"  # on our task but not getting closer to it
 
 
 class DroneManagerLike(Protocol):
@@ -78,6 +86,10 @@ class _Flight:
 
     mission: Mission
     last_seen: float
+    # Stall tracking, restarted when the drone first reports the task.
+    taken: bool = False
+    best_distance_m: float = math.inf
+    progressed_at: float = 0.0
 
 
 class RouteDispatcher:
@@ -94,7 +106,9 @@ class RouteDispatcher:
     same timeout.
 
     A drone that sends no state update for ``dropout_after_s`` is benched
-    (see ``BenchReason``). Its queued Missions are split among the drones
+    (see ``BenchReason``), and so is one that reports our task for
+    ``stall_after_s`` without getting ``stall_progress_m`` closer to its
+    setpoint than it has been (or without a position). Its queued Missions are split among the drones
     still flying (see ``split_among``), or wait in a pool until one is. Its
     in-flight Mission stays held by it and is never handed on: the drone
     may still be flying to that setpoint, and sending another drone there
@@ -119,12 +133,20 @@ class RouteDispatcher:
         clock: Callable[[], float],
         ack_timeout_s: float = DEFAULT_ACK_TIMEOUT_S,
         dropout_after_s: float = DEFAULT_DROPOUT_AFTER_S,
+        stall_after_s: float = DEFAULT_STALL_AFTER_S,
+        stall_progress_m: float = DEFAULT_STALL_PROGRESS_M,
     ) -> None:
         # isfinite too: NaN fails every comparison, so it would never time out.
-        if not (math.isfinite(ack_timeout_s) and ack_timeout_s > 0):
-            raise ValueError("ack_timeout_s must be positive and finite")
-        if not (math.isfinite(dropout_after_s) and dropout_after_s > 0):
-            raise ValueError("dropout_after_s must be positive and finite")
+        for name, value in (
+            ("ack_timeout_s", ack_timeout_s),
+            ("dropout_after_s", dropout_after_s),
+            ("stall_after_s", stall_after_s),
+            ("stall_progress_m", stall_progress_m),
+        ):
+            if not (math.isfinite(value) and value > 0):
+                raise ValueError(f"{name} must be positive and finite")
+        self._stall_after_s = stall_after_s
+        self._stall_progress_m = stall_progress_m
         self._manager = manager
         self._clock = clock
         self._ack_timeout_s = ack_timeout_s
@@ -239,6 +261,13 @@ class RouteDispatcher:
         """
 
         return dict(self._benched)
+
+    def quarantined(self) -> set[str]:
+        """
+        Drones currently benched for anything but a lost link.
+        """
+
+        return set(self._benched) - self.dropped()
 
     def dropped(self) -> set[str]:
         """
@@ -387,6 +416,8 @@ class RouteDispatcher:
                 flight = None
             elif ours:
                 flight.last_seen = now
+                if self._stalled(flight, state, now):
+                    self._bench(drone_id, BenchReason.STALLED)
                 return None
             else:
                 # Never taken, or lost after (e.g. the drone restarted).
@@ -412,6 +443,23 @@ class RouteDispatcher:
             self._send(drone_id, mission)
         return finished
 
+    def _stalled(self, flight: _Flight, state: DroneState, now: float) -> bool:
+        """
+        Updates the stall tracking for a drone on its task; True once it has
+        gone ``stall_after_s`` without getting closer.
+        """
+
+        if not flight.taken:
+            flight.taken = True
+            flight.progressed_at = now
+        distance_m = _distance_3d_m(state.position, flight.mission.target)
+        # The first known distance always counts; an unknown one never does.
+        closer = distance_m <= flight.best_distance_m - self._stall_progress_m
+        if math.isfinite(distance_m) and closer:
+            flight.best_distance_m = distance_m
+            flight.progressed_at = now
+        return now - flight.progressed_at >= self._stall_after_s
+
     def _send(self, drone_id: str, mission: Mission) -> None:
         try:
             sent = self._manager.send_location_command_sync(
@@ -427,3 +475,15 @@ class RouteDispatcher:
             return
         if not sent:
             logger.warning("could not send %s to %s", mission.task_id, drone_id)
+
+
+def _distance_3d_m(position: Coordinate | None, target: Coordinate) -> float:
+    """
+    Straight-line metres to the target; infinite with no position, which is
+    never progress.
+    """
+
+    if position is None:
+        return math.inf
+    east_m, north_m = coordinate_to_enu(target, position)
+    return math.sqrt(east_m**2 + north_m**2 + (position.alt - target.alt) ** 2)

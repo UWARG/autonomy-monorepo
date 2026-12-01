@@ -32,6 +32,9 @@ from .coverage import CoverageMap
 from .dispatch import (
     DEFAULT_ACK_TIMEOUT_S,
     DEFAULT_DROPOUT_AFTER_S,
+    DEFAULT_STALL_AFTER_S,
+    DEFAULT_STALL_PROGRESS_M,
+    BenchReason,
     DroneManagerLike,
     RouteDispatcher,
 )
@@ -76,6 +79,8 @@ class SurveyExecutive:
     If gaps remain after ``max_reshoot_rounds``, the survey still ends
     COMPLETE, with ``fully_covered`` False and the gaps counted in progress.
     If no drone is left, it waits until one rejoins or the operator aborts.
+    A drone that drops out or stalls keeps the leg it was flying, so no
+    other drone is sent there in that round (see ``RouteDispatcher``).
 
     Photos are matched to stitcher rejections by (drone_id, image_id), the
     way the stitcher names them, so a photo with no ``image_id`` never
@@ -95,6 +100,8 @@ class SurveyExecutive:
         settle_s: float = DEFAULT_SETTLE_S,
         ack_timeout_s: float = DEFAULT_ACK_TIMEOUT_S,
         dropout_after_s: float = DEFAULT_DROPOUT_AFTER_S,
+        stall_after_s: float = DEFAULT_STALL_AFTER_S,
+        stall_progress_m: float = DEFAULT_STALL_PROGRESS_M,
         run_id: str | None = None,
     ) -> None:
         if not (math.isfinite(settle_s) and settle_s >= 0.0):
@@ -108,7 +115,12 @@ class SurveyExecutive:
         self._clock = clock
         self._settle_s = settle_s
         self._dispatcher = RouteDispatcher(
-            manager, clock, ack_timeout_s=ack_timeout_s, dropout_after_s=dropout_after_s
+            manager,
+            clock,
+            ack_timeout_s=ack_timeout_s,
+            dropout_after_s=dropout_after_s,
+            stall_after_s=stall_after_s,
+            stall_progress_m=stall_progress_m,
         )
         # Guards everything but the photo inbox, so progress() never sees a
         # half-done tick.
@@ -229,12 +241,15 @@ class SurveyExecutive:
             done_by: dict[str, int] = {}
             for drone_id, _ in completed:
                 done_by[drone_id] = done_by.get(drone_id, 0) + 1
-            dropped = self._dispatcher.dropped()
+            benched = self._dispatcher.benched()
             drones = []
             for drone_id in self._dispatcher.drone_ids():
                 in_flight = self._dispatcher.in_flight(drone_id)
-                if drone_id in dropped:
+                reason = benched.get(drone_id)
+                if reason is BenchReason.LOST_LINK:
                     activity = DroneActivity.DROPPED
+                elif reason is not None:
+                    activity = DroneActivity.QUARANTINED
                 elif in_flight is not None:
                     activity = DroneActivity.FLYING
                 else:
@@ -246,6 +261,7 @@ class SurveyExecutive:
                         in_flight_task_id=None if in_flight is None else in_flight.task_id,
                         missions_done=done_by.get(drone_id, 0),
                         missions_remaining=len(self._dispatcher.remaining(drone_id)),
+                        bench_reason=None if reason is None else reason.value,
                     )
                 )
             covered = 0.0 if self._coverage is None else self._coverage.covered_fraction()
@@ -353,8 +369,8 @@ class SurveyExecutive:
             self._complete()
             return
 
-        dropped = self._dispatcher.dropped()
-        drones = [d for d in self._connected_drones() if d.drone_id not in dropped]
+        benched = self._dispatcher.benched()
+        drones = [d for d in self._connected_drones() if d.drone_id not in benched]
         if not drones:
             return  # wait for a drone to come back, or for an abort
         next_round = self._round_index + 1

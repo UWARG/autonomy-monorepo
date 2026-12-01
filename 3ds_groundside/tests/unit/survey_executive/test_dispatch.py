@@ -11,6 +11,7 @@ import random
 from collections import Counter
 
 import pytest
+from utils.src.coordinates import enu_to_coordinate
 from utils.src.types import Coordinate
 
 from src.drone_task_scheduler.mission import Mission
@@ -736,3 +737,178 @@ def test_leg_reached_just_before_a_drop_counts_once_on_return() -> None:
 
     assert dispatcher.completed() == [("a", "s-r0-a-000")]
     assert dispatcher.remaining("a") == []
+
+
+STALL_S = 60.0
+
+
+def short_of(target: Coordinate, metres: float) -> Coordinate:
+    """
+    A point ``metres`` south of the target at the same altitude.
+    """
+
+    return enu_to_coordinate(target, 0.0, -metres)
+
+
+def start_leg(fleet: FakeFleet, dispatcher: RouteDispatcher, metres: float) -> Mission:
+    """
+    Sends a its first Mission and has it report MOVING ``metres`` short.
+    """
+
+    dispatcher.tick()
+    mission = dispatcher.in_flight("a")
+    fleet.report("a", MissionState.MOVING, mission.task_id)
+    fleet.states["a"].position = short_of(mission.target, metres)
+    dispatcher.tick()
+    return mission
+
+
+@pytest.mark.parametrize("name", ["stall_after_s", "stall_progress_m"])
+@pytest.mark.parametrize("value", [0.0, -1.0, math.nan, math.inf])
+def test_bad_stall_settings_are_refused(name: str, value: float) -> None:
+    with pytest.raises(ValueError, match=name):
+        RouteDispatcher(FakeFleet(), FakeClock(), **{name: value})
+
+
+def test_drone_not_getting_closer_is_quarantined_with_its_leg() -> None:
+    fleet = FakeFleet("a", "b")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 3), "b": []})
+    mission = start_leg(fleet, dispatcher, 50.0)
+
+    fleet.clock.advance(STALL_S - 0.1)
+    dispatcher.tick()
+    assert dispatcher.quarantined() == set()
+
+    fleet.clock.advance(0.1)
+    dispatcher.tick()
+    dispatcher.tick()  # hands its queue on
+
+    assert dispatcher.benched() == {"a": BenchReason.STALLED}
+    assert dispatcher.quarantined() == {"a"}
+    assert dispatcher.dropped() == set()
+    assert ids(dispatcher.remaining("a")) == [mission.task_id]
+    assert ids(dispatcher.remaining("b")) == ["s-r0-a-001", "s-r0-a-002"]
+    assert ("b", mission.task_id) not in fleet.sent
+
+
+def test_drone_closing_in_slowly_is_not_quarantined() -> None:
+    fleet = FakeFleet("a")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1)})
+    mission = start_leg(fleet, dispatcher, 50.0)
+
+    # 4 m closer every 50 s: slow, but always within the stall window.
+    for step in range(1, 11):
+        fleet.clock.advance(50.0)
+        fleet.states["a"].position = short_of(mission.target, 50.0 - 4.0 * step)
+        dispatcher.tick()
+
+    assert dispatcher.benched() == {}
+
+
+def test_jitter_near_the_best_distance_is_not_progress() -> None:
+    fleet = FakeFleet("a")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1)})
+    mission = start_leg(fleet, dispatcher, 50.0)
+
+    for step in range(int(STALL_S)):
+        fleet.clock.advance(1.0)
+        wobble_m = 2.5 if step % 2 else -2.5
+        fleet.states["a"].position = short_of(mission.target, 50.0 + wobble_m)
+        dispatcher.tick()
+
+    assert dispatcher.benched() == {"a": BenchReason.STALLED}
+
+
+def test_drone_with_no_position_is_quarantined_after_the_window() -> None:
+    fleet = FakeFleet("a")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1)})
+    dispatcher.tick()
+    fleet.report("a", MissionState.MOVING, "s-r0-a-000")
+
+    # The window opens on the first tick that sees the task.
+    for _ in range(int(STALL_S) + 1):
+        fleet.clock.advance(1.0)
+        dispatcher.tick()
+
+    assert dispatcher.benched() == {"a": BenchReason.STALLED}
+
+
+def test_stall_window_starts_when_the_drone_takes_the_task() -> None:
+    fleet = FakeFleet("a")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1)})
+    dispatcher.tick()
+    fleet.clock.advance(TIMEOUT_S - 0.5)  # slow to report, but no resend yet
+    mission = dispatcher.in_flight("a")
+    fleet.report("a", MissionState.MOVING, mission.task_id)
+    fleet.states["a"].position = short_of(mission.target, 50.0)
+    dispatcher.tick()
+
+    fleet.clock.advance(STALL_S - 0.1)
+    dispatcher.tick()
+
+    assert dispatcher.benched() == {}
+
+
+def test_quarantined_drone_still_moving_gets_nothing_new() -> None:
+    fleet = FakeFleet("a")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 2)})
+    mission = start_leg(fleet, dispatcher, 50.0)
+    fleet.clock.advance(STALL_S)
+    dispatcher.tick()
+    sent_before = list(fleet.sent)
+
+    # Fresh telemetry, even getting closer, doesn't let it back in.
+    for step in range(1, 6):
+        fleet.clock.advance(TIMEOUT_S)
+        fleet.states["a"].position = short_of(mission.target, 50.0 - 5.0 * step)
+        dispatcher.tick()
+
+    assert dispatcher.quarantined() == {"a"}
+    assert fleet.sent == sent_before
+    assert ids(dispatcher.unassigned()) == ["s-r0-a-001"]
+    assert dispatcher.is_done() is False  # the pool waits for a drone
+
+
+def test_quarantined_drone_arriving_on_its_leg_finishes_it_and_rejoins() -> None:
+    fleet = FakeFleet("a")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 2)})
+    mission = start_leg(fleet, dispatcher, 50.0)
+    fleet.clock.advance(STALL_S)
+    dispatcher.tick()
+
+    fleet.clock.advance(1.0)
+    fleet.fly("a", mission.task_id)
+    finished = dispatcher.tick()
+
+    assert finished == [("a", mission.task_id)]
+    assert dispatcher.benched() == {}
+    # The pooled leg went back to it and was sent on the same tick.
+    assert fleet.sent[-1] == ("a", "s-r0-a-001")
+
+
+def test_quarantined_drone_reporting_idle_flies_its_held_leg_again() -> None:
+    fleet = FakeFleet("a")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1)})
+    mission = start_leg(fleet, dispatcher, 50.0)
+    fleet.clock.advance(STALL_S)
+    dispatcher.tick()
+
+    fleet.clock.advance(1.0)
+    fleet.report("a", MissionState.IDLE, None)
+    dispatcher.tick()
+
+    assert dispatcher.benched() == {}
+    assert fleet.sent == [("a", mission.task_id), ("a", mission.task_id)]
+    # Fresh timers: not quarantined again straight away.
+    fleet.report("a", MissionState.MOVING, mission.task_id)
+    fleet.clock.advance(STALL_S - 1.0)
+    dispatcher.tick()
+    assert dispatcher.benched() == {}

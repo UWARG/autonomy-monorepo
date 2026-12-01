@@ -32,7 +32,8 @@ class DroneActivity(Enum):
 
     FLYING = "FLYING"  # has a mission in flight
     IDLE = "IDLE"  # nothing in flight, waiting or finished
-    DROPPED = "DROPPED"  # stopped reporting; its missions went to others
+    DROPPED = "DROPPED"  # stopped reporting; its queued missions went to others
+    QUARANTINED = "QUARANTINED"  # stuck on its leg; its queued missions went to others
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,9 @@ class DroneProgress:
     in_flight_task_id: str | None
     missions_done: int
     missions_remaining: int
+    # Why a DROPPED or QUARANTINED drone gets no new work. Its in-flight
+    # task stays with it until it reports ARRIVED or IDLE.
+    bench_reason: str | None = None
 
 
 @dataclass(frozen=True)

@@ -71,6 +71,8 @@ class Harness:
         # Photo image_id from (drone_id, task_id); the task ID by default.
         self.name_photo: Callable[[str, str], str] = lambda drone_id, task_id: task_id
         self.held: list[ImageMessage] = []
+        # Drones that take their next command but never get there.
+        self.stuck: set[str] = set()
         self.executive = SurveyExecutive(
             make_request(**request_overrides),
             self.fleet,
@@ -86,6 +88,9 @@ class Harness:
         for drone_id, (task_id, target, yaw) in self.fleet.commands.items():
             state = self.fleet.states[drone_id]
             if drone_id in self.fleet.silent or state.active_task_id == task_id:
+                continue
+            if drone_id in self.stuck:
+                self.fleet.report(drone_id, MissionState.MOVING, task_id)
                 continue
             state.position = target
             self.fleet.fly(drone_id, task_id)
@@ -236,6 +241,30 @@ def test_dropped_drone_still_ends_fully_covered() -> None:
     held = by_id["drone-02"].in_flight_task_id
     assert held is not None
     assert all(task_id != held for drone_id, task_id in harness.fleet.sent if drone_id != "drone-02")
+    assert progress.missions_done == progress.missions_total - 1
+
+
+def test_stuck_drone_is_quarantined_and_the_survey_still_completes() -> None:
+    harness = Harness()
+    harness.executive.start()
+    harness.step()
+    harness.step()
+    harness.stuck.add("drone-02")
+
+    harness.run()
+
+    progress = harness.executive.progress()
+    assert progress.state is SurveyState.COMPLETE
+    assert progress.fully_covered
+    by_id = {drone.drone_id: drone for drone in progress.drones}
+    stuck = by_id["drone-02"]
+    assert stuck.activity is DroneActivity.QUARANTINED
+    assert stuck.bench_reason == "stalled"
+    assert progress.to_dict()["drones"][1]["activity"] == "QUARANTINED"
+    held = stuck.in_flight_task_id
+    assert held is not None
+    assert all(task_id != held for drone_id, task_id in harness.fleet.sent if drone_id != "drone-02")
+    # Its queued legs were flown by the others.
     assert progress.missions_done == progress.missions_total - 1
 
 
