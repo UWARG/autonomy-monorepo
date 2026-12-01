@@ -196,6 +196,23 @@ class ImageStitcher:
         """
         return list(self._rejections)
 
+    def photo_clusters(self) -> dict[tuple[str, str], int]:
+        """
+        Which cluster each placed photo is in, keyed by (drone_id, image_id).
+        Photos with the same number are joined on one piece of the map.
+
+        Held first photos aren't listed until they're placed. Read-only and
+        safe to call while `run` stitches on another thread, but a photo
+        that merges two clusters relabels them one at a time, so a read
+        during a merge can show some photos under the old number.
+        """
+        # Copy first: `run` may append while this reads.
+        photos = list(self._photos)
+        return {
+            (photo.message.drone_id, photo.message.image_id): photo.cluster
+            for photo in photos
+        }
+
     @property
     def reference(self) -> tuple[float, float] | None:
         """

@@ -45,6 +45,9 @@ stitcher.save(Path("map.png"))  # map.png + map.json (GPS corners, m/px)
   after maps already in the folder so none are overwritten.
 - Photos that can't be used are skipped and listed in `stitcher.rejections`
   as `(drone_id, image_id, reason)`.
+- `stitcher.photo_clusters()` maps each placed photo's `(drone_id, image_id)`
+  to its cluster: photos with the same number are joined on one piece of the
+  map. The survey executive uses it to count only photos that were joined.
 - `files.load_photo_run(run_dir)` reads a photo run saved by the 3ds airside
   camera node. That node doesn't log roll, pitch or yaw yet, so until it adds
   an `attitude` entry those photos are rejected.
