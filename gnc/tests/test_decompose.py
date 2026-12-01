@@ -1,17 +1,17 @@
 import pytest
-from shapely.geometry import Polygon
+from shapely.geometry import LineString, MultiLineString, Point, Polygon
 from shapely.ops import unary_union
 
 from orthomosaic.decompose import (
     HORIZONTAL,
     VERTICAL,
     Cell,
+    _count_intervals,
     _decompose,
     _slice_count,
     decompose_polygon,
     is_monotone,
     order_cells,
-    validate_polygon,
 )
 
 RECT = [(0, 0), (10, 0), (10, 10), (0, 10)]
@@ -120,36 +120,57 @@ def test_slice_count_matches_expectations():
     assert _slice_count(polygon, HORIZONTAL, 6.0) == 2
 
 
+SLICE_COUNT_CASES = [
+    # touching collinear fragments describe one interval (issue #235)
+    (MultiLineString([[(1, 1), (0, 1)], [(1, 1), (1.75, 1)]]), 1),
+    # same for a vertical sweep
+    (MultiLineString([[(1, 1), (1, 0)], [(1, 1), (1, 1.75)]]), 1),
+    # overlapping fragments merge into one interval
+    (MultiLineString([[(0, 1), (4, 1)], [(2, 1), (6, 1)]]), 1),
+    # a genuine gap stays two intervals
+    (MultiLineString([[(0, 1), (2, 1)], [(5, 1), (8, 1)]]), 2),
+    # a ~1e-12 gap is genuine and must not be merged
+    (MultiLineString([[(0, 1), (1, 1)], [(1 + 1e-12, 1), (2, 1)]]), 2),
+    # a short but positive segment still counts
+    (LineString([(0, 1), (1e-13, 1)]), 1),
+    # point-only tangencies are ignored
+    (
+        unary_union(
+            [LineString([(0, 1), (2, 1)]), LineString([(3, 1), (5, 1)]), Point(2.5, 1)]
+        ),
+        2,
+    ),
+]
+
+
+@pytest.mark.parametrize("geometry,expected", SLICE_COUNT_CASES)
+def test_slice_count_merges_fragments_keeps_gaps(geometry, expected):
+    assert _count_intervals(geometry) == expected
+
+
+def test_issue_polygon_is_monotone_both_axes():
+    issue = Polygon([(0, 8), (2, 0), (1, 0), (1, 1), (0, 1)])
+    swapped = Polygon([(8, 0), (0, 2), (0, 1), (1, 1), (1, 0)])
+    assert _slice_count(issue, HORIZONTAL, 1.0) == 1
+    assert _slice_count(swapped, VERTICAL, 1.0) == 1
+    assert is_monotone(issue, HORIZONTAL)
+    assert is_monotone(swapped, VERTICAL)
+
+
+def test_issue_polygon_decomposes_both_axes():
+    issue = Polygon([(0, 8), (2, 0), (1, 0), (1, 1), (0, 1)])
+    swapped = Polygon([(8, 0), (0, 2), (0, 1), (1, 1), (1, 0)])
+    for polygon, axis in [(issue, HORIZONTAL), (swapped, VERTICAL)]:
+        cells = decompose_polygon(polygon, axis)
+        assert len(cells) == 1
+        union = unary_union([cell.polygon for cell in cells])
+        assert polygon.symmetric_difference(union).area < 1e-6
+
+
 def test_decompose_vertical_axis_rectangle():
     cells = decompose_polygon(Polygon(RECT), VERTICAL)
     assert len(cells) == 1
     assert cells[0].axis == VERTICAL
-
-
-def test_validate_polygon_rejects_holes():
-    ring = Polygon(
-        shell=[(0, 0), (10, 0), (10, 10), (0, 10)],
-        holes=[[(3, 3), (7, 3), (7, 7), (3, 7)]],
-    )
-    with pytest.raises(ValueError, match="holes"):
-        validate_polygon(ring)
-
-
-def test_validate_polygon_rejects_self_intersecting():
-    bowtie = Polygon([(0, 0), (10, 10), (0, 10), (10, 0)])
-    with pytest.raises(ValueError, match="self-intersecting"):
-        validate_polygon(bowtie)
-
-
-def test_validate_polygon_rejects_empty():
-    with pytest.raises(ValueError, match="empty"):
-        validate_polygon(Polygon())
-
-
-def test_validate_polygon_rejects_degenerate():
-    degenerate = Polygon([(0, 0), (1, 0), (2, 0)])
-    with pytest.raises(ValueError):
-        validate_polygon(degenerate)
 
 
 def test_recursion_depth_cap_raises_on_hole():

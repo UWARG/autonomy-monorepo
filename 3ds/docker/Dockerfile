@@ -1,14 +1,15 @@
-FROM ros:humble-ros-base AS dev
+FROM ros:humble-ros-base@sha256:a18afd4a42ad603579d03b9012385dfeaf2e848423f0a6c41699766e7849c86c AS dev
 
 ENV DEBIAN_FRONTEND=noninteractive
 
 SHELL ["/bin/bash", "-lc"]
 
 ARG ROS_SNAPSHOT=2026-08-07
-COPY 3ds/docker/ros-snapshots.asc /usr/share/keyrings/ros-snapshots.asc
-RUN gpg --batch --dearmor -o /usr/share/keyrings/ros-snapshots.gpg /usr/share/keyrings/ros-snapshots.asc \
-  && chmod 644 /usr/share/keyrings/ros-snapshots.gpg \
-  && rm /etc/apt/sources.list.d/ros2.sources \
+COPY 3ds/docker/ros-snapshots.asc /tmp/ros-snapshots.asc
+RUN gpg --dearmor --batch --yes \
+      --output /usr/share/keyrings/ros-snapshots.gpg /tmp/ros-snapshots.asc \
+  && rm /tmp/ros-snapshots.asc
+RUN rm /etc/apt/sources.list.d/ros2.sources \
   && printf 'Types: deb\nURIs: http://snapshots.ros.org/humble/%s/ubuntu\nSuites: jammy\nComponents: main\nSigned-By: /usr/share/keyrings/ros-snapshots.gpg\n' \
      "${ROS_SNAPSHOT}" > /etc/apt/sources.list.d/ros2-snapshot.sources
 
