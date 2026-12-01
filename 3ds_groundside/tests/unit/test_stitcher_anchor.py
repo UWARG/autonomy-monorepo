@@ -233,3 +233,23 @@ def test_fit_that_no_match_agrees_with_is_refused(camera):
         others[40:] += scatter
         matches.append(_Match(a, points, others, others))
     assert stitcher._estimate_pose(matches) is None
+
+
+def test_photo_clusters_lists_each_placed_photo_by_drone_and_image(camera):
+    stitcher = ImageStitcher(matcher=object(), camera=camera)
+    image = np.zeros((480, 640, 3), np.uint8)
+    # Two drones using the same file name must stay separate.
+    for drone_id, image_id, cluster in [
+        ("drone-01", "img_0", 0),
+        ("drone-02", "img_0", 1),
+        ("drone-02", "img_1", 1),
+    ]:
+        message = ImageMessage(
+            43.0, -80.0, ALTITUDE_M, image, 0.0, 0.0, 0.0, drone_id, image_id
+        )
+        stitcher._photos.append(_Photo(message, None, 0.0, 0.0, cluster=cluster))
+    assert stitcher.photo_clusters() == {
+        ("drone-01", "img_0"): 0,
+        ("drone-02", "img_0"): 1,
+        ("drone-02", "img_1"): 1,
+    }
