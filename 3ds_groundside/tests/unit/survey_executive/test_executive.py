@@ -73,6 +73,8 @@ class Harness:
         self.held: list[ImageMessage] = []
         # Drones that take their next command but never get there.
         self.stuck: set[str] = set()
+        # Drones that ignore every command and stay IDLE.
+        self.deaf: set[str] = set()
         self.executive = SurveyExecutive(
             make_request(**request_overrides),
             self.fleet,
@@ -88,6 +90,8 @@ class Harness:
         for drone_id, (task_id, target, yaw) in self.fleet.commands.items():
             state = self.fleet.states[drone_id]
             if drone_id in self.fleet.silent or state.active_task_id == task_id:
+                continue
+            if drone_id in self.deaf:
                 continue
             if drone_id in self.stuck:
                 self.fleet.report(drone_id, MissionState.MOVING, task_id)
@@ -266,6 +270,26 @@ def test_stuck_drone_is_quarantined_and_the_survey_still_completes() -> None:
     assert all(task_id != held for drone_id, task_id in harness.fleet.sent if drone_id != "drone-02")
     # Its queued legs were flown by the others.
     assert progress.missions_done == progress.missions_total - 1
+
+
+def test_drone_ignoring_commands_is_quarantined_and_the_survey_completes() -> None:
+    harness = Harness()
+    harness.deaf.add("drone-02")
+    harness.executive.start()
+
+    harness.run()
+
+    progress = harness.executive.progress()
+    assert progress.state is SurveyState.COMPLETE
+    by_id = {drone.drone_id: drone for drone in progress.drones}
+    assert by_id["drone-02"].activity is DroneActivity.QUARANTINED
+    assert by_id["drone-02"].bench_reason == "no ack"
+    assert by_id["drone-02"].missions_done == 0
+    # Its first leg is held; the rest of its route was flown by the others.
+    held = by_id["drone-02"].in_flight_task_id
+    assert all(task_id != held for drone_id, task_id in harness.fleet.sent if drone_id != "drone-02")
+    flown_by_others = {t for d, t in harness.fleet.sent if d != "drone-02" and "-drone-02-" in t}
+    assert flown_by_others
 
 
 def test_waits_for_a_drone_when_none_is_left_to_reshoot() -> None:

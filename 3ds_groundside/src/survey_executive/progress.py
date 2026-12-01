@@ -33,7 +33,7 @@ class DroneActivity(Enum):
     FLYING = "FLYING"  # has a mission in flight
     IDLE = "IDLE"  # nothing in flight, waiting or finished
     DROPPED = "DROPPED"  # stopped reporting; its queued missions went to others
-    QUARANTINED = "QUARANTINED"  # stuck on its leg; its queued missions went to others
+    QUARANTINED = "QUARANTINED"  # stuck or not taking commands; queue went to others
 
 
 @dataclass(frozen=True)

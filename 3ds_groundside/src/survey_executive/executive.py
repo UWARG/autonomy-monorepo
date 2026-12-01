@@ -30,6 +30,7 @@ from src.image_stitcher.message import ImageMessage
 
 from .coverage import CoverageMap
 from .dispatch import (
+    DEFAULT_ACK_DEADLINE_S,
     DEFAULT_ACK_TIMEOUT_S,
     DEFAULT_DROPOUT_AFTER_S,
     DEFAULT_STALL_AFTER_S,
@@ -79,7 +80,7 @@ class SurveyExecutive:
     If gaps remain after ``max_reshoot_rounds``, the survey still ends
     COMPLETE, with ``fully_covered`` False and the gaps counted in progress.
     If no drone is left, it waits until one rejoins or the operator aborts.
-    A drone that drops out or stalls keeps the leg it was flying, so no
+    A drone that drops out, stalls or never takes its task keeps the leg it was flying, so no
     other drone is sent there in that round (see ``RouteDispatcher``).
 
     Photos are matched to stitcher rejections by (drone_id, image_id), the
@@ -102,6 +103,7 @@ class SurveyExecutive:
         dropout_after_s: float = DEFAULT_DROPOUT_AFTER_S,
         stall_after_s: float = DEFAULT_STALL_AFTER_S,
         stall_progress_m: float = DEFAULT_STALL_PROGRESS_M,
+        ack_deadline_s: float = DEFAULT_ACK_DEADLINE_S,
         run_id: str | None = None,
     ) -> None:
         if not (math.isfinite(settle_s) and settle_s >= 0.0):
@@ -121,6 +123,7 @@ class SurveyExecutive:
             dropout_after_s=dropout_after_s,
             stall_after_s=stall_after_s,
             stall_progress_m=stall_progress_m,
+            ack_deadline_s=ack_deadline_s,
         )
         # Guards everything but the photo inbox, so progress() never sees a
         # half-done tick.

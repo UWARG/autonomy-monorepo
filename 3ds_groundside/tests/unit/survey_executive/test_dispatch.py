@@ -474,6 +474,8 @@ def test_short_silence_does_not_drop_a_drone() -> None:
     dispatcher = make_dispatcher(fleet)
     dispatcher.load({"a": route("a", 2), "b": route("b", 1)})
     dispatcher.tick()
+    fleet.report("a", MissionState.MOVING, "s-r0-a-000")
+    fleet.report("b", MissionState.MOVING, "s-r0-b-000")
     fleet.kill("a")
 
     fleet.clock.advance(DROPOUT_S - 0.1)
@@ -724,6 +726,7 @@ def test_leg_reached_just_before_a_drop_counts_once_on_return() -> None:
     dispatcher = make_dispatcher(fleet)
     dispatcher.load({"a": route("a", 2), "b": route("b", 1)})
     dispatcher.tick()
+    fleet.report("b", MissionState.MOVING, "s-r0-b-000")
     # a reaches 000 but dies before the dispatcher sees the report.
     fleet.fly("a", "s-r0-a-000")
     fleet.kill("a")
@@ -912,3 +915,123 @@ def test_quarantined_drone_reporting_idle_flies_its_held_leg_again() -> None:
     fleet.clock.advance(STALL_S - 1.0)
     dispatcher.tick()
     assert dispatcher.benched() == {}
+
+
+DEADLINE_S = 10.0
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, math.nan, math.inf])
+def test_bad_ack_deadline_is_refused(value: float) -> None:
+    with pytest.raises(ValueError, match="ack_deadline_s"):
+        RouteDispatcher(FakeFleet(), FakeClock(), ack_deadline_s=value)
+
+
+def test_drone_that_never_takes_its_task_is_quarantined_at_the_deadline() -> None:
+    fleet = FakeFleet("a", "b")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 2), "b": []})
+    dispatcher.tick()
+
+    for _ in range(3):
+        fleet.clock.advance(TIMEOUT_S)
+        dispatcher.tick()
+    assert dispatcher.benched() == {}
+    assert fleet.sent.count(("a", "s-r0-a-000")) == 4
+
+    fleet.clock.advance(DEADLINE_S - 3 * TIMEOUT_S)
+    dispatcher.tick()
+    dispatcher.tick()  # hands its queue on
+
+    assert dispatcher.benched() == {"a": BenchReason.NO_ACK}
+    assert ids(dispatcher.remaining("a")) == ["s-r0-a-000"]
+    assert ids(dispatcher.remaining("b")) == ["s-r0-a-001"]
+    assert ("b", "s-r0-a-000") not in fleet.sent
+
+
+def test_failing_sends_count_toward_the_deadline() -> None:
+    fleet = FakeFleet("a")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1)})
+
+    def time_out(*_: object) -> bool:
+        raise TimeoutError
+
+    fleet.send_location_command_sync = time_out
+    for _ in range(int(DEADLINE_S)):
+        dispatcher.tick()
+        fleet.clock.advance(1.0)
+    dispatcher.tick()
+
+    assert dispatcher.benched() == {"a": BenchReason.NO_ACK}
+
+
+def test_deadline_restarts_when_a_drone_loses_a_task_it_had() -> None:
+    fleet = FakeFleet("a")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1)})
+    dispatcher.tick()
+    fleet.clock.advance(DEADLINE_S - 1.0)
+    fleet.report("a", MissionState.MOVING, "s-r0-a-000")
+    dispatcher.tick()
+
+    fleet.clock.advance(5.0)
+    fleet.report("a", MissionState.IDLE, None)  # e.g. the drone restarted
+    dispatcher.tick()
+    fleet.clock.advance(DEADLINE_S - 0.1)
+    dispatcher.tick()
+    assert dispatcher.benched() == {}
+
+    fleet.clock.advance(0.1)
+    dispatcher.tick()
+    assert dispatcher.benched() == {"a": BenchReason.NO_ACK}
+
+
+def test_drone_still_idle_on_nothing_stays_quarantined() -> None:
+    fleet = FakeFleet("a")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1)})
+    dispatcher.tick()
+    fleet.clock.advance(DEADLINE_S)
+    dispatcher.tick()
+    assert dispatcher.benched() == {"a": BenchReason.NO_ACK}
+    sent_before = list(fleet.sent)
+
+    for _ in range(10):
+        fleet.clock.advance(1.0)
+        dispatcher.tick()
+
+    assert dispatcher.benched() == {"a": BenchReason.NO_ACK}
+    assert fleet.sent == sent_before
+    assert dispatcher.is_done()  # the held leg is left for a reshoot
+
+
+def test_quarantined_drone_rejoins_when_its_report_changes() -> None:
+    fleet = FakeFleet("a")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1)})
+    dispatcher.tick()
+    fleet.clock.advance(DEADLINE_S)
+    dispatcher.tick()
+
+    fleet.clock.advance(1.0)
+    fleet.report("a", MissionState.ARRIVED, "an-operator-setpoint")
+    dispatcher.tick()
+
+    assert dispatcher.benched() == {}
+    assert fleet.sent[-1] == ("a", "s-r0-a-000")
+
+
+def test_drone_idle_on_our_task_is_quarantined_once_not_in_a_loop() -> None:
+    fleet = FakeFleet("a")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1)})
+    dispatcher.tick()
+    fleet.report("a", MissionState.IDLE, "s-r0-a-000")
+
+    for _ in range(3 * int(STALL_S)):
+        fleet.clock.advance(1.0)
+        dispatcher.tick()
+
+    assert dispatcher.benched() == {"a": BenchReason.STALLED}
+    assert fleet.sent == [("a", "s-r0-a-000")]
+    assert dispatcher.is_done()
