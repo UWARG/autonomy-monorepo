@@ -168,12 +168,13 @@ def assert_routes_flown_in_order(fleet: FleetHarness) -> None:
             assert flown == sorted(flown), f"{drone_id} flew {route} out of order"
 
 
-def assert_fully_covered(progress: SurveyProgress) -> None:
+def assert_fully_covered(progress: SurveyProgress, held: int = 0) -> None:
     assert progress.state is SurveyState.COMPLETE, progress.abort_reason
     assert progress.fully_covered
     assert progress.gaps_remaining == 0
     assert progress.percent_covered == pytest.approx(100.0)
-    assert progress.missions_done == progress.missions_total
+    # Legs held by dropped drones are never flown: coverage decides.
+    assert progress.missions_done == progress.missions_total - held
     assert progress.missions_unassigned == 0
 
 
@@ -199,10 +200,12 @@ def test_survey_survives_a_drone_killed_partway(fleet: FleetHarness) -> None:
 
     progress = fly_survey(fleet, executive, partway=("drone-02", 3))
 
-    assert_fully_covered(progress)
+    assert_fully_covered(progress, held=1)
     drones = {drone.drone_id: drone for drone in progress.drones}
     assert drones["drone-02"].activity is DroneActivity.DROPPED
-    assert drones["drone-02"].missions_remaining == 0
+    assert drones["drone-02"].missions_remaining == 1
+    held = drones["drone-02"].in_flight_task_id
+    assert held is not None
     flown = flown_in_order(fleet)
     taken_over = [
         task_id
@@ -212,16 +215,20 @@ def test_survey_survives_a_drone_killed_partway(fleet: FleetHarness) -> None:
     ]
     assert taken_over, "nobody took over drone-02's route"
     assert len(taken_over) == len(set(taken_over))
-    # Only what the executive counted done is drone-02's. A mission it was
-    # flying when killed goes back to the pool, even if its photo got out.
-    # drone-02 flies its own route in order, so those are its first ones.
+    # The leg drone-02 was flying when killed stays with it: no other drone
+    # is sent where it may still be heading.
+    assert held not in taken_over
+    # drone-02 flies its own route in order, so its done ones come first.
     done_by_02 = set(flown["drone-02"][: drones["drone-02"].missions_done])
     assert done_by_02.isdisjoint(taken_over)
     route_02 = set(flown["drone-02"]) | set(taken_over)
     photographed = {
         photo.image_id for photo in fleet.photos if "-r0-drone-02-" in photo.image_id
     }
-    assert photographed == route_02, "a drone-02 mission was never photographed"
+    # The held leg's photo may or may not have got out before the kill.
+    assert photographed - {held} == route_02 - {held}, (
+        "a drone-02 mission was never photographed"
+    )
     assert_routes_flown_in_order(fleet)
 
 

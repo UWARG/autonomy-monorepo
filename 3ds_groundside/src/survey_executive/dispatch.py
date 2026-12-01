@@ -14,6 +14,7 @@ import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import Enum
 from typing import Protocol
 
 from utils.src.types import Coordinate
@@ -41,6 +42,18 @@ RETRYABLE_SEND_ERRORS: tuple[type[BaseException], ...] = (
     concurrent.futures.TimeoutError,
     ConnectionError,
 )
+
+
+# States in which a drone takes a new command.
+_FREE = (MissionState.IDLE, MissionState.ARRIVED)
+
+
+class BenchReason(Enum):
+    """
+    Why a drone gets no new work.
+    """
+
+    LOST_LINK = "lost link"  # no state update for dropout_after_s
 
 
 class DroneManagerLike(Protocol):
@@ -80,11 +93,18 @@ class RouteDispatcher:
     returns False or raises one of ``RETRYABLE_SEND_ERRORS`` is retried on the
     same timeout.
 
-    A drone that sends no state update for ``dropout_after_s`` is dropped:
-    its unfinished Missions, including the one in flight, are split among
-    the drones still flying (see ``split_among``). If none are left they
-    wait in a pool until one is. A dropped drone that reports again rejoins
-    with an empty queue and only gets Missions still in the pool.
+    A drone that sends no state update for ``dropout_after_s`` is benched
+    (see ``BenchReason``). Its queued Missions are split among the drones
+    still flying (see ``split_among``), or wait in a pool until one is. Its
+    in-flight Mission stays held by it and is never handed on: the drone
+    may still be flying to that setpoint, and sending another drone there
+    could put two in one place. A held Mission doesn't keep the round open
+    (``is_done``); if it is never flown it leaves a gap for the reshoot.
+
+    A benched drone rejoins only on a fresh report of ARRIVED or IDLE, since
+    a drone that is still MOVING is on a leg we can't account for. ARRIVED
+    on the held Mission finishes it; otherwise the held Mission is resent.
+    A rejoined drone gets only Missions still in the pool.
 
     A drone counts as reporting on a tick where it is connected and its
     ``last_update_timestamp`` has changed since the last tick. Only the
@@ -117,7 +137,7 @@ class RouteDispatcher:
         self._seen_at: dict[str, float] = {}
         # The last timestamp read for each drone, to spot new reports.
         self._last_stamp: dict[str, float | None] = {}
-        self._dropped: set[str] = set()
+        self._benched: dict[str, BenchReason] = {}
         # Unassigned runs of Missions, each still in planned order.
         self._pool: list[list[Mission]] = []
 
@@ -139,7 +159,7 @@ class RouteDispatcher:
         for drone_id, route in routes.items():
             self._seen_at.setdefault(drone_id, now)
             queue = self._queues.setdefault(drone_id, [])
-            if drone_id in self._dropped:
+            if drone_id in self._benched:
                 if route:
                     self._pool.append(list(route))
             else:
@@ -155,22 +175,25 @@ class RouteDispatcher:
 
         now = self._clock()
         states = self._manager.get_all_drones()
-        for drone_id in self._queues:
-            reported = self._new_report(drone_id, states.get(drone_id))
-            if reported:
-                self._seen_at[drone_id] = now
-            if drone_id in self._dropped:
-                if reported:
-                    logger.info("%s is reporting again, rejoining", drone_id)
-                    self._dropped.discard(drone_id)
-            elif now - self._seen_at[drone_id] >= self._dropout_after_s:
-                self._drop(drone_id)
-        self._reassign(states)
-
         finished: list[tuple[str, str]] = []
         for drone_id in self._queues:
             state = states.get(drone_id)
-            if drone_id in self._dropped or state is None or not state.connected:
+            reported = self._new_report(drone_id, state)
+            if reported:
+                self._seen_at[drone_id] = now
+            if drone_id in self._benched:
+                # A report implies a connected state.
+                if reported and state.mission_state in _FREE:
+                    done = self._rejoin(drone_id, state)
+                    if done is not None:
+                        finished.append((drone_id, done))
+            elif now - self._seen_at[drone_id] >= self._dropout_after_s:
+                self._bench(drone_id, BenchReason.LOST_LINK)
+        self._reassign(states)
+
+        for drone_id in self._queues:
+            state = states.get(drone_id)
+            if drone_id in self._benched or state is None or not state.connected:
                 continue
             done = self._step(drone_id, state)
             if done is not None:
@@ -195,7 +218,8 @@ class RouteDispatcher:
 
     def remaining(self, drone_id: str) -> list[Mission]:
         """
-        The drone's unfinished Missions in order, the in-flight one first.
+        The drone's unfinished Missions in order, the in-flight (or held)
+        one first.
         """
 
         flight = self._flights.get(drone_id)
@@ -209,12 +233,23 @@ class RouteDispatcher:
 
         return list(self._queues)
 
-    def dropped(self) -> set[str]:
+    def benched(self) -> dict[str, BenchReason]:
         """
-        Drones currently dropped out.
+        Drones currently getting no new work, and why.
         """
 
-        return set(self._dropped)
+        return dict(self._benched)
+
+    def dropped(self) -> set[str]:
+        """
+        Drones currently benched for a lost link.
+        """
+
+        return {
+            drone_id
+            for drone_id, reason in self._benched.items()
+            if reason is BenchReason.LOST_LINK
+        }
 
     def unassigned(self) -> list[Mission]:
         """
@@ -225,10 +260,12 @@ class RouteDispatcher:
 
     def is_done(self) -> bool:
         """
-        True once every loaded Mission has finished.
+        True once every loaded Mission has finished, except those held by
+        benched drones.
         """
 
-        return not self._flights and not self._pool and not any(self._queues.values())
+        active = any(drone_id not in self._benched for drone_id in self._flights)
+        return not active and not self._pool and not any(self._queues.values())
 
     def _new_report(self, drone_id: str, state: DroneState | None) -> bool:
         """
@@ -249,16 +286,47 @@ class RouteDispatcher:
             and (not seen_before or stamp != previous)
         )
 
-    def _drop(self, drone_id: str) -> None:
-        run = self.remaining(drone_id)
+    def _bench(self, drone_id: str, reason: BenchReason) -> None:
+        """
+        Hands the drone's queue on and keeps its in-flight Mission with it.
+        """
+
+        queued = self._queues[drone_id]
+        held = self.in_flight(drone_id)
         logger.warning(
-            "%s dropped out with %d unfinished missions", drone_id, len(run)
+            "%s benched (%s): holding %s, handing on %d queued missions",
+            drone_id,
+            reason.value,
+            "nothing" if held is None else held.task_id,
+            len(queued),
         )
-        self._dropped.add(drone_id)
-        self._flights.pop(drone_id, None)
+        self._benched[drone_id] = reason
         self._queues[drone_id] = []
-        if run:
-            self._pool.append(run)
+        if queued:
+            self._pool.append(queued)
+
+    def _rejoin(self, drone_id: str, state: DroneState) -> str | None:
+        """
+        Takes back a benched drone that reported ARRIVED or IDLE. Returns
+        the held task ID if the drone arrived on it.
+        """
+
+        logger.info("%s is %s again, rejoining", drone_id, state.mission_state.name)
+        del self._benched[drone_id]
+        flight = self._flights.get(drone_id)
+        if flight is None:
+            return None
+        mission = flight.mission
+        if (
+            state.mission_state is MissionState.ARRIVED
+            and state.active_task_id == mission.task_id
+        ):
+            del self._flights[drone_id]
+            return mission.task_id
+        # Fly the held Mission after all, as if it were sent for the first time.
+        self._flights[drone_id] = _Flight(mission, last_seen=self._clock())
+        self._send(drone_id, mission)
+        return None
 
     def _reassign(self, states: dict[str, DroneState]) -> None:
         """
@@ -268,7 +336,7 @@ class RouteDispatcher:
         survivors = [
             drone_id
             for drone_id in self._queues
-            if drone_id not in self._dropped
+            if drone_id not in self._benched
             and (state := states.get(drone_id)) is not None
             and state.connected
         ]
@@ -335,9 +403,8 @@ class RouteDispatcher:
                 return None
 
         queue = self._queues[drone_id]
-        free = state.mission_state in (MissionState.IDLE, MissionState.ARRIVED)
         # Send right after a finish too: the drone is ARRIVED on that task.
-        if queue and free:
+        if queue and state.mission_state in _FREE:
             # In flight from now on, even if this send fails: the resend
             # above takes over.
             mission = queue.pop(0)

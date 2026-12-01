@@ -15,7 +15,11 @@ from utils.src.types import Coordinate
 
 from src.drone_task_scheduler.mission import Mission
 from src.groundside_manager.groundside_manager import DroneState, MissionState
-from src.survey_executive.dispatch import DroneManagerLike, RouteDispatcher
+from src.survey_executive.dispatch import (
+    BenchReason,
+    DroneManagerLike,
+    RouteDispatcher,
+)
 from tests.fakes import FakeClock
 from tests.unit.survey_executive.factories import LAT0, LON0
 from tests.unit.survey_executive.fakes import FakeFleet
@@ -430,7 +434,7 @@ def ids(missions: list[Mission]) -> list[str]:
     return [mission.task_id for mission in missions]
 
 
-def test_dropped_drone_hands_its_unfinished_route_to_a_survivor() -> None:
+def test_dropped_drone_hands_its_queue_on_and_holds_its_leg() -> None:
     fleet = FakeFleet("a", "b")
     dispatcher = make_dispatcher(fleet)
     dispatcher.load({"a": route("a", 3), "b": route("b", 1)})
@@ -442,13 +446,26 @@ def test_dropped_drone_hands_its_unfinished_route_to_a_survivor() -> None:
     assert dispatcher.tick() == [("b", "s-r0-b-000")]
 
     assert dispatcher.dropped() == {"a"}
-    assert dispatcher.remaining("a") == []
-    assert ids(dispatcher.remaining("b")) == [
-        "s-r0-a-000",
-        "s-r0-a-001",
-        "s-r0-a-002",
-    ]
-    assert fleet.sent[-1] == ("b", "s-r0-a-000")
+    assert dispatcher.benched() == {"a": BenchReason.LOST_LINK}
+    # a may still be flying to a-000, so nobody else is sent there.
+    assert ids(dispatcher.remaining("a")) == ["s-r0-a-000"]
+    assert ids(dispatcher.remaining("b")) == ["s-r0-a-001", "s-r0-a-002"]
+    assert fleet.sent[-1] == ("b", "s-r0-a-001")
+    assert ("b", "s-r0-a-000") not in fleet.sent
+
+
+def test_held_leg_does_not_keep_the_round_open() -> None:
+    fleet = FakeFleet("a", "b")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1), "b": []})
+    dispatcher.tick()
+    fleet.kill("a")
+    fleet.clock.advance(DROPOUT_S)
+    dispatcher.tick()
+
+    assert dispatcher.is_done()
+    assert ids(dispatcher.remaining("a")) == ["s-r0-a-000"]
+    assert fleet.sent == [("a", "s-r0-a-000")]
 
 
 def test_short_silence_does_not_drop_a_drone() -> None:
@@ -478,15 +495,17 @@ def test_missions_wait_when_no_drone_is_left() -> None:
     fleet.clock.advance(DROPOUT_S)
     dispatcher.tick()
 
-    assert ids(dispatcher.unassigned()) == ["s-r0-a-000", "s-r0-a-001"]
+    assert ids(dispatcher.unassigned()) == ["s-r0-a-001"]
     assert not dispatcher.is_done()
 
-    fleet.revive("a")
+    fleet.revive("a")  # IDLE: it never took a-000
     dispatcher.tick()
 
     assert dispatcher.dropped() == set()
     assert dispatcher.unassigned() == []
+    # The held leg is resent first, then the pooled one follows it.
     assert fleet.sent[-1] == ("a", "s-r0-a-000")
+    assert ids(dispatcher.remaining("a")) == ["s-r0-a-000", "s-r0-a-001"]
 
 
 def test_drone_that_never_reports_is_dropped_after_the_grace_period() -> None:
@@ -504,7 +523,7 @@ def test_drone_that_never_reports_is_dropped_after_the_grace_period() -> None:
     assert fleet.sent == [("a", "s-r0-ghost-000")]
 
 
-def test_rejoined_drone_does_not_get_its_old_missions_back() -> None:
+def test_rejoined_drone_gets_only_its_held_leg_back() -> None:
     fleet = FakeFleet("a", "b")
     dispatcher = make_dispatcher(fleet)
     dispatcher.load({"a": route("a", 2), "b": []})
@@ -517,8 +536,55 @@ def test_rejoined_drone_does_not_get_its_old_missions_back() -> None:
     dispatcher.tick()
 
     assert dispatcher.dropped() == set()
+    assert ids(dispatcher.remaining("a")) == ["s-r0-a-000"]
+    assert ids(dispatcher.remaining("b")) == ["s-r0-a-001"]
+
+
+def test_dropped_drone_still_moving_stays_benched() -> None:
+    fleet = FakeFleet("a", "b")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1), "b": []})
+    dispatcher.tick()
+    fleet.kill("a")
+    fleet.clock.advance(DROPOUT_S)
+    dispatcher.tick()
+    sent_before = list(fleet.sent)
+
+    fleet.revive("a")
+    fleet.report("a", MissionState.MOVING, "somewhere-else")
+    for _ in range(5):
+        fleet.clock.advance(TIMEOUT_S)
+        dispatcher.tick()
+
+    assert dispatcher.dropped() == {"a"}
+    assert fleet.sent == sent_before
+
+    fleet.report("a", MissionState.ARRIVED, "somewhere-else")
+    fleet.clock.advance(1.0)
+    dispatcher.tick()
+
+    assert dispatcher.dropped() == set()
+    assert fleet.sent[-1] == ("a", "s-r0-a-000")
+
+
+def test_dropped_drone_that_arrives_on_its_held_leg_finishes_it() -> None:
+    fleet = FakeFleet("a", "b")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1), "b": []})
+    dispatcher.tick()
+    fleet.report("a", MissionState.MOVING, "s-r0-a-000")
+    dispatcher.tick()
+    fleet.kill("a")
+    fleet.clock.advance(DROPOUT_S)
+    dispatcher.tick()
+
+    fleet.revive("a")
+    fleet.fly("a", "s-r0-a-000")
+
+    assert dispatcher.tick() == [("a", "s-r0-a-000")]
+    assert dispatcher.completed() == [("a", "s-r0-a-000")]
     assert dispatcher.remaining("a") == []
-    assert ids(dispatcher.remaining("b")) == ["s-r0-a-000", "s-r0-a-001"]
+    assert fleet.sent == [("a", "s-r0-a-000")]
 
 
 def test_load_for_a_dropped_drone_goes_to_the_survivors() -> None:
@@ -582,8 +648,15 @@ def test_random_dropouts_finish_every_mission_exactly_once(seed: int) -> None:
     assert dispatcher.is_done()
     assert ever_dropped, "seed never dropped a drone; the test proves nothing"
     finished = Counter(task for _, task in dispatcher.completed())
+    # Legs held by drones still down at the end are left for a reshoot.
+    held = {
+        dispatcher.in_flight(drone_id).task_id
+        for drone_id in dispatcher.benched()
+        if dispatcher.in_flight(drone_id) is not None
+    }
     planned = {m.task_id for planned in routes.values() for m in planned}
-    assert set(finished) == planned
+    assert set(finished) | held == planned
+    assert not set(finished) & held
     assert set(finished.values()) == {1}
 
 
@@ -615,7 +688,7 @@ def test_disconnected_drone_is_dropped_even_if_still_stamped() -> None:
         dispatcher.tick()
 
     assert dispatcher.dropped() == {"a"}
-    assert ids(dispatcher.remaining("b")) == ["s-r0-a-000", "s-r0-a-001"]
+    assert ids(dispatcher.remaining("b")) == ["s-r0-a-001"]
 
 
 def test_timestamp_in_the_future_does_not_keep_a_dead_drone_alive() -> None:
@@ -645,7 +718,7 @@ def test_manager_clock_ahead_of_ours_is_still_reporting() -> None:
     assert dispatcher.dropped() == set()
 
 
-def test_task_dropped_while_arrived_is_redone_once() -> None:
+def test_leg_reached_just_before_a_drop_counts_once_on_return() -> None:
     fleet = FakeFleet("a", "b")
     dispatcher = make_dispatcher(fleet)
     dispatcher.load({"a": route("a", 2), "b": route("b", 1)})
@@ -655,15 +728,11 @@ def test_task_dropped_while_arrived_is_redone_once() -> None:
     fleet.kill("a")
     fleet.clock.advance(DROPOUT_S)
     dispatcher.tick()
-    assert ids(dispatcher.remaining("b")) == [
-        "s-r0-b-000",
-        "s-r0-a-000",
-        "s-r0-a-001",
-    ]
+    assert ids(dispatcher.remaining("b")) == ["s-r0-b-000", "s-r0-a-001"]
 
-    # Back online, still reporting ARRIVED on the task it lost.
+    # Back online, still reporting ARRIVED on the leg it held.
     fleet.revive("a")
     dispatcher.tick()
 
-    assert dispatcher.completed() == []
+    assert dispatcher.completed() == [("a", "s-r0-a-000")]
     assert dispatcher.remaining("a") == []

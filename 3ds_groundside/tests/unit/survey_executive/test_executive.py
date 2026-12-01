@@ -231,7 +231,12 @@ def test_dropped_drone_still_ends_fully_covered() -> None:
     assert sum(drone.missions_done for drone in progress.drones) == progress.missions_done
     by_id = {drone.drone_id: drone for drone in progress.drones}
     assert by_id["drone-02"].activity is DroneActivity.DROPPED
-    assert by_id["drone-02"].missions_remaining == 0
+    # It keeps the leg it was flying; nobody else is sent there.
+    assert by_id["drone-02"].missions_remaining == 1
+    held = by_id["drone-02"].in_flight_task_id
+    assert held is not None
+    assert all(task_id != held for drone_id, task_id in harness.fleet.sent if drone_id != "drone-02")
+    assert progress.missions_done == progress.missions_total - 1
 
 
 def test_waits_for_a_drone_when_none_is_left_to_reshoot() -> None:
