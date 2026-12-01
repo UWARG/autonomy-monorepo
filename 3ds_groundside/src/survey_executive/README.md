@@ -92,7 +92,10 @@ drone and would scramble the planned routes. A drone gets its next setpoint
 only after it reports `ARRIVED` with the previous `task_id`.
 `send_location_command_sync` only says whether a command was sent, so a
 command the drone never reports (for example one it turned down while
-`MOVING`) is resent unchanged after `ack_timeout_s`.
+`MOVING`) is resent unchanged every `ack_timeout_s`. A send that returns
+false, times out or loses the connection is retried the same way; the
+setpoint stays in flight, since a timed-out send may still have reached the
+drone. Any other error from the send aborts the survey.
 
 **Dropout.** A drone is dropped when it sends no new state update for
 `dropout_after_s`. Its unflown setpoints, including the one in flight, are

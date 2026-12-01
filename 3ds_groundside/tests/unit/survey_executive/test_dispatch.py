@@ -4,6 +4,8 @@ Unit tests for route-preserving dispatch of planned Missions.
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import math
 import random
 from collections import Counter
@@ -196,18 +198,38 @@ def test_failed_send_keeps_the_mission_at_the_head() -> None:
     assert fleet.sent == [("a", "s-r0-a-000")]
 
 
-def test_failed_resend_is_tried_again_next_tick() -> None:
-    class FlakyFleet(FakeFleet):
-        def __init__(self) -> None:
-            super().__init__("a")
-            self.fail_next = False
+class FlakyFleet(FakeFleet):
+    """
+    Fails the next ``failures`` sends: returns False, or raises ``error``.
+    With ``deliver``, a raising send still reaches the drone first, like a
+    reply that timed out after the command went out.
+    """
 
-        def send_location_command_sync(self, drone_id, task_id, target, yaw):  # type: ignore[no-untyped-def]
-            if self.fail_next:
-                self.fail_next = False
-                return False
+    def __init__(
+        self,
+        failures: int = 0,
+        error: BaseException | None = None,
+        deliver: bool = False,
+    ) -> None:
+        super().__init__("a")
+        self.failures = failures
+        self.error = error
+        self.deliver = deliver
+        self.attempts: list[float] = []
+
+    def send_location_command_sync(self, drone_id, task_id, target, yaw):  # type: ignore[no-untyped-def]
+        self.attempts.append(self.clock())
+        if self.failures == 0:
             return super().send_location_command_sync(drone_id, task_id, target, yaw)
+        self.failures -= 1
+        if self.error is None:
+            return False
+        if self.deliver:
+            super().send_location_command_sync(drone_id, task_id, target, yaw)
+        raise self.error
 
+
+def test_failed_resend_is_retried_after_the_timeout_not_every_tick() -> None:
     fleet = FlakyFleet()
     clock = fleet.clock
     dispatcher = make_dispatcher(fleet)
@@ -215,12 +237,83 @@ def test_failed_resend_is_tried_again_next_tick() -> None:
     dispatcher.tick()
 
     clock.advance(TIMEOUT_S)
-    fleet.fail_next = True
+    fleet.failures = 1
     dispatcher.tick()
     assert len(fleet.sent) == 1
 
+    for _ in range(5):
+        clock.advance(0.5)
+        dispatcher.tick()
+    assert len(fleet.sent) == 1  # 2.5 s after the failed try
+
+    clock.advance(0.5)
     dispatcher.tick()
     assert len(fleet.sent) == 2
+
+
+def test_a_failed_first_send_is_in_flight_and_resent_after_the_timeout() -> None:
+    fleet = FlakyFleet(failures=1)
+    clock = fleet.clock
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 2)})
+
+    dispatcher.tick()
+    assert fleet.sent == []
+    assert dispatcher.in_flight("a").task_id == "s-r0-a-000"
+
+    clock.advance(TIMEOUT_S)
+    dispatcher.tick()
+    assert fleet.sent == [("a", "s-r0-a-000")]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError("send timed out"),
+        concurrent.futures.TimeoutError(),
+        asyncio.TimeoutError(),
+        ConnectionResetError("link reset"),
+    ],
+)
+def test_a_send_that_times_out_or_loses_the_link_is_retried(
+    error: BaseException,
+) -> None:
+    fleet = FlakyFleet(failures=2, error=error)
+    clock = fleet.clock
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1)})
+
+    started = clock()
+    for _ in range(3):
+        dispatcher.tick()
+        clock.advance(TIMEOUT_S)
+
+    assert [at - started for at in fleet.attempts] == [0.0, TIMEOUT_S, 2 * TIMEOUT_S]
+    assert fleet.sent == [("a", "s-r0-a-000")]
+
+
+def test_a_send_that_raised_after_reaching_the_drone_is_not_sent_twice() -> None:
+    fleet = FlakyFleet(failures=1, error=TimeoutError("reply lost"), deliver=True)
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 2)})
+    dispatcher.tick()
+
+    fleet.report("a", MissionState.MOVING, "s-r0-a-000")
+    dispatcher.tick()
+    fleet.fly("a", "s-r0-a-000")
+
+    assert dispatcher.tick() == [("a", "s-r0-a-000")]
+    assert fleet.sent == [("a", "s-r0-a-000"), ("a", "s-r0-a-001")]
+    assert dispatcher.completed() == [("a", "s-r0-a-000")]
+
+
+def test_an_unexpected_send_error_is_not_swallowed() -> None:
+    fleet = FlakyFleet(failures=1, error=TypeError("bad argument"))
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1)})
+
+    with pytest.raises(TypeError, match="bad argument"):
+        dispatcher.tick()
 
 
 def test_disconnected_drone_is_skipped_without_losing_missions() -> None:

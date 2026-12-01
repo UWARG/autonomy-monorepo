@@ -8,6 +8,8 @@ scramble the planned routes.
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import logging
 import math
 from collections.abc import Callable
@@ -29,6 +31,17 @@ DEFAULT_ACK_TIMEOUT_S = 3.0
 # Long enough that a short websocket reconnect doesn't reshuffle routes.
 DEFAULT_DROPOUT_AFTER_S = 10.0
 
+# Send errors worth retrying: the link timed out or dropped. Until Python 3.11
+# the asyncio and concurrent.futures timeouts are not the built-in one, and a
+# sync send that bridges to an event loop raises one of them. Anything else
+# is a bug and still aborts the survey.
+RETRYABLE_SEND_ERRORS: tuple[type[BaseException], ...] = (
+    TimeoutError,
+    asyncio.TimeoutError,
+    concurrent.futures.TimeoutError,
+    ConnectionError,
+)
+
 
 class DroneManagerLike(Protocol):
     """
@@ -46,7 +59,8 @@ class DroneManagerLike(Protocol):
 class _Flight:
     """
     The Mission a drone was last sent, and when it was last (re)sent or seen
-    reporting it.
+    reporting it. Recorded before the send, since a send that times out may
+    still have reached the drone.
     """
 
     mission: Mission
@@ -62,7 +76,9 @@ class RouteDispatcher:
     whether the drone took it: a MOVING drone turns it down over the link. So
     the command is resent unchanged whenever the drone has gone
     ``ack_timeout_s`` without reporting its ``task_id`` (the mock drone
-    re-accepts an exact resend without restarting the leg).
+    re-accepts an exact resend without restarting the leg). A send that
+    returns False or raises one of ``RETRYABLE_SEND_ERRORS`` is retried on the
+    same timeout.
 
     A drone that sends no state update for ``dropout_after_s`` is dropped:
     its unfinished Missions, including the one in flight, are split among
@@ -312,21 +328,35 @@ class RouteDispatcher:
                         drone_id,
                         flight.mission.task_id,
                     )
-                    if self._send(drone_id, flight.mission):
-                        flight.last_seen = now
+                    # Restart the timeout on every attempt, sent or not,
+                    # so a failing link is retried every ack_timeout_s.
+                    flight.last_seen = now
+                    self._send(drone_id, flight.mission)
                 return None
 
         queue = self._queues[drone_id]
         free = state.mission_state in (MissionState.IDLE, MissionState.ARRIVED)
         # Send right after a finish too: the drone is ARRIVED on that task.
-        if queue and free and self._send(drone_id, queue[0]):
-            self._flights[drone_id] = _Flight(queue.pop(0), last_seen=now)
+        if queue and free:
+            # In flight from now on, even if this send fails: the resend
+            # above takes over.
+            mission = queue.pop(0)
+            self._flights[drone_id] = _Flight(mission, last_seen=now)
+            self._send(drone_id, mission)
         return finished
 
-    def _send(self, drone_id: str, mission: Mission) -> bool:
-        sent = self._manager.send_location_command_sync(
-            drone_id, mission.task_id, mission.target, mission.yaw
-        )
+    def _send(self, drone_id: str, mission: Mission) -> None:
+        try:
+            sent = self._manager.send_location_command_sync(
+                drone_id, mission.task_id, mission.target, mission.yaw
+            )
+        except RETRYABLE_SEND_ERRORS as error:
+            logger.warning(
+                "sending %s to %s failed (%r), will retry",
+                mission.task_id,
+                drone_id,
+                error,
+            )
+            return
         if not sent:
             logger.warning("could not send %s to %s", mission.task_id, drone_id)
-        return sent
