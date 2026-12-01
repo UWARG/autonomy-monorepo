@@ -68,6 +68,9 @@ class SurveyProgress:
     # None until the first round is flown and checked for gaps.
     gaps_remaining: int | None
     gaps_unplanned: int = 0  # gaps the planner refused in the last reshoot
+    # Received photos the stitcher hasn't placed or rejected yet (always 0
+    # without stitcher_clusters). A flown round waits on these.
+    photos_pending: int = 0
     abort_reason: str | None = None
     drones: list[DroneProgress] = field(default_factory=list)
 

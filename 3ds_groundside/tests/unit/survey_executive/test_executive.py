@@ -67,6 +67,7 @@ class Harness:
     def __init__(
         self,
         clusters: bool = False,
+        max_settle_s: float = 60.0,
         **request_overrides: object,
     ) -> None:
         self.fleet = FakeFleet(*DRONES)
@@ -76,6 +77,8 @@ class Harness:
         # task ID, or None to leave it unprocessed for now.
         self.placed: dict[tuple[str, str], int] = {}
         self.cluster_of: Callable[[str], int | None] = lambda task_id: 0
+        # Kept photos left unprocessed, as (drone_id, image_id).
+        self.backlog: list[tuple[str, str]] = []
         self.keep_photo: Callable[[str], bool] = lambda task_id: True
         # Photo image_id from (drone_id, task_id); the task ID by default.
         self.name_photo: Callable[[str, str], str] = lambda drone_id, task_id: task_id
@@ -91,6 +94,7 @@ class Harness:
             stitcher_clusters=(lambda: dict(self.placed)) if clusters else None,
             clock=self.fleet.clock,
             settle_s=SETTLE_S,
+            max_settle_s=max_settle_s,
             run_id=RUN_ID,
         )
 
@@ -112,7 +116,9 @@ class Harness:
             if self.keep_photo(task_id):
                 self.executive.on_photo(photo)
                 cluster = self.cluster_of(task_id)
-                if cluster is not None:
+                if cluster is None:
+                    self.backlog.append((drone_id, photo.image_id))
+                else:
                     self.placed[(drone_id, photo.image_id)] = cluster
             else:
                 self.held.append(photo)
@@ -968,3 +974,86 @@ def test_photos_the_stitcher_could_not_join_are_reshot() -> None:
     assert progress.fully_covered
     assert progress.round_index == 1
     assert progress.photos_rejected == 0
+
+
+def time_from_flown_to(harness: Harness, state: SurveyState) -> float:
+    """
+    Seconds from round 0 being flown until the survey reaches ``state``.
+    """
+
+    harness.run_until(lambda: round_flown(harness))
+    flown_at = harness.fleet.clock()
+    harness.run_until(lambda: harness.executive.state is state)
+    return harness.fleet.clock() - flown_at
+
+
+def test_round_waits_until_the_stitcher_has_processed_every_photo() -> None:
+    harness = Harness(clusters=True)
+    harness.cluster_of = lambda task_id: None  # the stitcher is backlogged
+    harness.executive.start()
+    harness.run_until(lambda: round_flown(harness))
+
+    for _ in range(int(SETTLE_S) + 5):
+        harness.step()
+    progress = harness.executive.progress()
+    assert progress.state is SurveyState.SURVEYING
+    assert progress.photos_pending == progress.missions_total > 0
+
+    # It catches up: the round ends on the next tick, with nothing to reshoot.
+    harness.placed.update(dict.fromkeys(harness.backlog, 0))
+    harness.step()
+    progress = harness.executive.progress()
+    assert progress.state is SurveyState.COMPLETE
+    assert progress.fully_covered
+    assert progress.round_index == 0
+    assert progress.photos_pending == 0
+
+
+def test_a_rejected_photo_counts_as_processed() -> None:
+    harness = Harness(clusters=True)
+    rejected = {f"survey-1-{RUN_ID}-r0-drone-01-{index:03d}" for index in range(4)}
+
+    def reject(task_id: str) -> int | None:
+        if task_id in rejected:
+            harness.rejected.append(("drone-01", task_id, "too few matches"))
+            return None
+        return 0
+
+    harness.cluster_of = reject
+    harness.executive.start()
+
+    # Only the minimum settle, not the cap.
+    assert time_from_flown_to(harness, SurveyState.RESHOOTING) <= SETTLE_S + 2.0
+
+
+def test_photos_the_stitcher_never_processes_become_gaps_at_the_cap() -> None:
+    harness = Harness(clusters=True, max_settle_s=20.0)
+    stalled = {f"survey-1-{RUN_ID}-r0-drone-01-{index:03d}" for index in range(4)}
+    harness.cluster_of = lambda task_id: None if task_id in stalled else 0
+    harness.executive.start()
+
+    waited_s = time_from_flown_to(harness, SurveyState.RESHOOTING)
+    assert 20.0 <= waited_s <= 22.0
+    assert harness.executive.progress().gaps_remaining > 0
+    harness.run()
+
+    progress = harness.executive.progress()
+    assert progress.state is SurveyState.COMPLETE
+    assert progress.fully_covered
+    assert progress.round_index == 1
+    assert progress.photos_pending == len(stalled)
+
+
+def test_without_stitcher_clusters_nothing_is_pending() -> None:
+    harness = Harness()
+    harness.executive.start()
+    harness.run_until(lambda: round_flown(harness))
+    assert harness.executive.progress().photos_pending == 0
+
+
+@pytest.mark.parametrize("max_settle_s", [1.0, math.inf, math.nan])
+def test_max_settle_must_be_finite_and_at_least_settle(max_settle_s: float) -> None:
+    with pytest.raises(ValueError, match="max_settle_s"):
+        SurveyExecutive(
+            make_request(), FakeFleet(), settle_s=5.0, max_settle_s=max_settle_s
+        )

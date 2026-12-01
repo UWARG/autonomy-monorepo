@@ -48,8 +48,12 @@ from .reshoot import plan_reshoot
 logger = logging.getLogger(__name__)
 
 # Photos and stitcher rejections arrive after ARRIVED, and the stitcher holds
-# its first photos back, so wait this long before calling a spot a gap.
+# its first photos back, so wait at least this long before calling a spot a gap.
 DEFAULT_SETTLE_S = 5.0
+# With stitcher_clusters, the wait also lasts until the stitcher has placed or
+# rejected every photo, but never longer than this, so a stalled stitcher
+# can't hold the survey. An assumption until timed against real flights.
+DEFAULT_MAX_SETTLE_S = 60.0
 
 # (drone_id, image_id, reason), the shape of ``ImageStitcher.rejections``.
 Rejection = tuple[str, str, str]
@@ -76,6 +80,11 @@ class SurveyExecutive:
     cluster covering the most area count, so photos the stitcher couldn't
     join to the main map are reshot. Without it every accepted photo counts.
     Feeding photos to the stitcher is the caller's job.
+
+    A flown round settles for at least ``settle_s``. With
+    ``stitcher_clusters`` it also waits until the stitcher has placed or
+    rejected every named photo received, for up to ``max_settle_s``; photos
+    still unprocessed then count as gaps.
 
     ``tick`` does all the work and is meant to run on one thread (see
     ``SurveyRunner``). ``on_photo`` may be called from any thread; the other
@@ -106,6 +115,7 @@ class SurveyExecutive:
         stitcher_clusters: Callable[[], PhotoClusters] | None = None,
         clock: Callable[[], float] = time.monotonic,
         settle_s: float = DEFAULT_SETTLE_S,
+        max_settle_s: float = DEFAULT_MAX_SETTLE_S,
         ack_timeout_s: float = DEFAULT_ACK_TIMEOUT_S,
         dropout_after_s: float = DEFAULT_DROPOUT_AFTER_S,
         stall_after_s: float = DEFAULT_STALL_AFTER_S,
@@ -115,6 +125,8 @@ class SurveyExecutive:
     ) -> None:
         if not (math.isfinite(settle_s) and settle_s >= 0.0):
             raise ValueError("settle_s must be non-negative and finite")
+        if not (math.isfinite(max_settle_s) and max_settle_s >= settle_s):
+            raise ValueError("max_settle_s must be finite and at least settle_s")
         if run_id is not None and not run_id.strip():
             raise ValueError("run_id must not be blank")
         self._run_id = uuid.uuid4().hex[:8] if run_id is None else run_id
@@ -124,6 +136,7 @@ class SurveyExecutive:
         self._stitcher_clusters = stitcher_clusters
         self._clock = clock
         self._settle_s = settle_s
+        self._max_settle_s = max_settle_s
         self._dispatcher = RouteDispatcher(
             manager,
             clock,
@@ -233,9 +246,21 @@ class SurveyExecutive:
             now = self._clock()
             if self._round_done_at is None:
                 self._round_done_at = now
-            if now - self._round_done_at >= self._settle_s:
+            waited_s = now - self._round_done_at
+            if waited_s >= self._settle_s:
                 # Anything that arrived during this tick still counts.
                 self._take_stitcher_results()
+                pending = len(self._pending_keys())
+                if pending and waited_s < self._max_settle_s:
+                    return  # the stitcher is still catching up
+                if pending:
+                    logger.warning(
+                        "round %d: stitcher still has %d photos after %.0f s;"
+                        " counting them as gaps",
+                        self._round_index,
+                        pending,
+                        waited_s,
+                    )
                 self._finish_round()
 
     def abort(self, reason: str = "operator abort") -> None:
@@ -286,6 +311,7 @@ class SurveyExecutive:
                 photos_received=len(self._received_keys) + self._unnamed_photos,
                 # Only photos this survey received: the stitcher may hold others.
                 photos_rejected=len(self._rejected_keys & self._received_keys),
+                photos_pending=len(self._pending_keys()),
                 missions_done=len(completed),
                 missions_total=self._missions_total,
                 missions_unassigned=len(self._dispatcher.unassigned()),
@@ -355,6 +381,16 @@ class SurveyExecutive:
                 logger.info("photo %s covers no ground", key)
                 continue
             self._coverage.add_photo(key, footprint)
+
+    def _pending_keys(self) -> set[tuple[str, str]]:
+        """
+        Photos received but neither placed nor rejected by the stitcher yet.
+        Always empty without ``stitcher_clusters``: nothing says it's done.
+        """
+
+        if self._stitcher_clusters is None:
+            return set()
+        return self._received_keys - self._placed.keys() - self._rejected_keys
 
     def _take_stitcher_results(self) -> None:
         self._take_photos()
