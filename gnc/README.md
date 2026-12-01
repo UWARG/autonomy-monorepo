@@ -59,8 +59,9 @@ if setpoints is not None:
 The planner divides one survey into contiguous groups of whole passes. Known
 starts help assign groups by distance to the first or last capture. The planner
 assigns the remaining groups by drone ID. Each ID gets ordered photo setpoints,
-with an empty list for a drone without a pass. Invalid requests return
-`(False, None)`.
+with an empty list for a drone without a pass. With one drone,
+`request.start` is the fallback start; with several drones, it is ignored in
+favour of each `DroneSpec`'s start. Invalid requests return `(False, None)`.
 
 ### What it computes
 
