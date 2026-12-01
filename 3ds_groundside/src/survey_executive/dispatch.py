@@ -97,6 +97,9 @@ class _Flight:
     taken: bool = False
     best_distance_m: float = math.inf
     progressed_at: float = 0.0
+    # Held by a benched drone when a later round was loaded: that round may
+    # already send another drone to the same setpoint, so it is never resent.
+    stale: bool = False
 
 
 class RouteDispatcher:
@@ -128,8 +131,11 @@ class RouteDispatcher:
     a drone that is still MOVING is on a leg we can't account for. A
     quarantined (not dropped) drone must also report a state or task other
     than the one it was benched on, so a drone stuck IDLE stays out. ARRIVED
-    on the held Mission finishes it; otherwise the held Mission is resent.
-    A rejoined drone gets only Missions still in the pool.
+    on the held Mission finishes it; otherwise the held Mission is resent,
+    unless a later round was loaded while it was held: that round's reshoot
+    may already send another drone to the same setpoint, so the held
+    Mission is dropped instead. A rejoined drone gets only Missions still
+    in the pool.
 
     A drone counts as reporting on a tick where it is connected and its
     ``last_update_timestamp`` has changed since the last tick. Only the
@@ -194,6 +200,10 @@ class RouteDispatcher:
             raise ValueError(f"duplicate task IDs: {sorted(repeated) or new_ids}")
         self._task_ids.update(new_ids)
         now = self._clock()
+        for drone_id in self._benched:
+            held = self._flights.get(drone_id)
+            if held is not None:
+                held.stale = True
         for drone_id, route in routes.items():
             self._seen_at.setdefault(drone_id, now)
             queue = self._queues.setdefault(drone_id, [])
@@ -386,6 +396,12 @@ class RouteDispatcher:
         ):
             del self._flights[drone_id]
             return mission.task_id
+        if flight.stale:
+            logger.info(
+                "%s: not resending %s, its round is over", drone_id, mission.task_id
+            )
+            del self._flights[drone_id]
+            return None
         # Fly the held Mission after all, as if it were sent for the first time.
         now = self._clock()
         self._flights[drone_id] = _Flight(mission, last_seen=now, unacked_since=now)

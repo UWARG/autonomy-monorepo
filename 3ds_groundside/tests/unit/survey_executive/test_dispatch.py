@@ -590,6 +590,60 @@ def test_dropped_drone_that_arrives_on_its_held_leg_finishes_it() -> None:
     assert fleet.sent == [("a", "s-r0-a-000")]
 
 
+def drop_a_holding_its_only_leg_then_reshoot_it_with_b(
+    fleet: FakeFleet, dispatcher: RouteDispatcher
+) -> Mission:
+    """
+    a drops holding r0-a-000, the round ends, and r1 sends b to the same
+    setpoint. Returns the held Mission.
+    """
+
+    dispatcher.load({"a": route("a", 1), "b": []})
+    dispatcher.tick()
+    held = dispatcher.in_flight("a")
+    fleet.kill("a")
+    fleet.clock.advance(DROPOUT_S)
+    dispatcher.tick()
+    assert dispatcher.is_done()
+
+    reshoot = Mission(task_id="s-r1-b-000", target=held.target, yaw=held.yaw)
+    dispatcher.load({"b": [reshoot]})
+    dispatcher.tick()
+    assert fleet.commands["b"][1] == held.target
+    return held
+
+
+def test_drone_rejoining_after_its_round_is_not_sent_to_the_old_setpoint() -> None:
+    fleet = FakeFleet("a", "b")
+    dispatcher = make_dispatcher(fleet)
+    held = drop_a_holding_its_only_leg_then_reshoot_it_with_b(fleet, dispatcher)
+    sent_before = list(fleet.sent)
+
+    fleet.revive("a")  # back IDLE, as if its task was lost
+    for _ in range(3):
+        fleet.clock.advance(TIMEOUT_S)
+        dispatcher.tick()
+
+    assert dispatcher.benched() == {}
+    # Coordinates, not task IDs: a resend would carry a's old ID.
+    assert [sent for sent in fleet.sent[len(sent_before) :] if sent[0] == "a"] == []
+    assert fleet.commands["a"][1] == held.target  # only the original r0 send
+    assert fleet.sent.count(("a", held.task_id)) == 1
+    assert dispatcher.remaining("a") == []
+
+
+def test_late_arrival_on_a_leg_from_a_closed_round_still_counts() -> None:
+    fleet = FakeFleet("a", "b")
+    dispatcher = make_dispatcher(fleet)
+    held = drop_a_holding_its_only_leg_then_reshoot_it_with_b(fleet, dispatcher)
+
+    fleet.revive("a")
+    fleet.fly("a", held.task_id)
+
+    assert dispatcher.tick() == [("a", held.task_id)]
+    assert dispatcher.remaining("a") == []
+
+
 def test_load_for_a_dropped_drone_goes_to_the_survivors() -> None:
     fleet = FakeFleet("a", "b")
     dispatcher = make_dispatcher(fleet)
