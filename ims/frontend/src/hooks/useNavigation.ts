@@ -26,6 +26,11 @@ interface Coordinate {
   alt: number;
 }
 
+/** airside_interfaces/PositionTarget: the target plus the path to it, which is not used here. */
+interface PositionTarget {
+  target: Coordinate;
+}
+
 export interface NavigationState {
   /** Latest position setpoint; altitude is relative to home. */
   setpoint?: PositionMessage;
@@ -52,8 +57,10 @@ export default function useNavigation(): NavigationState {
       const value = { lat: msg.latitude, lon: msg.longitude, alt: msg.altitude };
       if (isFiniteCoord(value)) setSetpoint({ value, at: source.now() });
     };
-    const onTarget = (msg: Coordinate) => {
-      const value = { lat: msg.lat, lon: msg.lon, alt: msg.alt };
+    const onTarget = (msg: PositionTarget) => {
+      const t = msg.target;
+      if (!t) return;
+      const value = { lat: t.lat, lon: t.lon, alt: t.alt };
       if (isFiniteCoord(value)) setTarget({ value, at: source.now() });
     };
     const onWaypoints = (msg: { waypoints: Coordinate[] }) => {
@@ -65,7 +72,11 @@ export default function useNavigation(): NavigationState {
       'mavros_msgs/GlobalPositionTarget',
       onSetpoint,
     );
-    const unsubscribeTarget = source.subscribe<Coordinate>(TARGET_TOPIC, 'airside_interfaces/Coordinate', onTarget);
+    const unsubscribeTarget = source.subscribe<PositionTarget>(
+      TARGET_TOPIC,
+      'airside_interfaces/PositionTarget',
+      onTarget,
+    );
     const unsubscribeWaypoints = source.subscribe<{ waypoints: Coordinate[] }>(
       WAYPOINTS_TOPIC,
       'airside_interfaces/WaypointList',
