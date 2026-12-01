@@ -33,9 +33,9 @@ runner.start()                  # calls executive.tick() twice a second
 stitcher.add(message)
 executive.on_photo(message)     # safe from any thread
 
-executive.progress().to_dict()  # for the dashboard (#213)
+executive.progress().to_dict()  # for the dashboard (#213); gaps_remaining is None until a round is checked
 executive.abort()               # operator abort; no more commands are sent
-runner.stop()
+runner.stop()                   # also aborts the survey if it is still running
 ```
 
 - `start()` uses the drones the manager reports as connected. Bad input
@@ -47,8 +47,8 @@ runner.stop()
 - Feeding photos to the stitcher stays with the caller. The executive only
   reads `stitcher.rejections`, and matches them to photos by
   `(drone_id, image_id)`, so a photo without an `image_id` never counts as
-  coverage. Photos sent before `start()` or after the end are dropped, and a
-  photo sent twice counts once.
+  coverage. Photos sent before `start()` or after the end are dropped, a
+  photo sent twice counts once, and only each photo's metadata is queued.
 - `tick()` sends the drone commands while holding the executive's lock, so
   `progress()` and `abort()` wait for it. Keep the manager's
   `send_location_command_sync` from blocking for long.

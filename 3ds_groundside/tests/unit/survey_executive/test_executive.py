@@ -5,10 +5,12 @@ progress, against the fake fleet with synthetic nadir photos.
 
 from __future__ import annotations
 
+import gc
 import json
 import math
 import re
 import threading
+import weakref
 from collections.abc import Callable
 
 import numpy as np
@@ -799,3 +801,69 @@ def test_a_rerun_does_not_finish_a_setpoint_from_an_old_arrived_report() -> None
 def test_a_blank_run_id_is_refused() -> None:
     with pytest.raises(ValueError, match="run_id"):
         SurveyExecutive(make_request(), FakeFleet(), run_id=" ")
+
+
+def test_queued_photos_do_not_keep_their_pixels() -> None:
+    harness = Harness()
+    harness.executive.start()
+    target = Coordinate(RECTANGLE[0].lat, RECTANGLE[0].lon, 30.0)
+    photo = photo_at("drone-01", "IMG_0001", target, 0.0)
+    pixels = weakref.ref(photo.img)
+
+    harness.executive.on_photo(photo)
+    del photo
+    gc.collect()
+
+    assert pixels() is None
+    harness.executive.tick()
+    assert harness.executive.progress().photos_received == 1
+
+
+def test_gaps_remaining_is_unknown_until_a_round_is_checked() -> None:
+    harness = Harness()
+    assert harness.executive.progress().gaps_remaining is None
+
+    harness.executive.start()
+    harness.step()
+    assert harness.executive.progress().gaps_remaining is None
+
+    harness.run()
+    assert harness.executive.progress().gaps_remaining == 0
+
+
+def test_gaps_remaining_stays_unknown_after_an_early_abort() -> None:
+    harness = Harness()
+    harness.executive.start()
+    harness.step()
+
+    harness.executive.abort()
+
+    progress = harness.executive.progress()
+    assert progress.gaps_remaining is None
+    assert progress.to_dict()["gaps_remaining"] is None
+
+
+def test_stopping_the_runner_aborts_the_survey() -> None:
+    harness = Harness()
+    harness.executive.start()
+    runner = SurveyRunner(harness.executive, rate_hz=200.0)
+
+    runner.start()
+    runner.stop()
+
+    progress = harness.executive.progress()
+    assert progress.state is SurveyState.ABORTED
+    assert progress.abort_reason == "runner stopped"
+
+
+def test_the_runner_thread_cannot_keep_the_process_alive() -> None:
+    harness = Harness()
+    harness.executive.start()
+    runner = SurveyRunner(harness.executive, rate_hz=200.0)
+
+    runner.start()
+    try:
+        threads = [t for t in threading.enumerate() if t.name == "survey-executive"]
+        assert threads and all(thread.daemon for thread in threads)
+    finally:
+        runner.stop()

@@ -13,7 +13,9 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 
+import numpy as np
 from shapely.geometry import Polygon
 from utils.src.coordinates import (
     anchor_for_boundary,
@@ -47,6 +49,9 @@ DEFAULT_SETTLE_S = 5.0
 
 # (drone_id, image_id, reason), the shape of ``ImageStitcher.rejections``.
 Rejection = tuple[str, str, str]
+
+# Queued photos keep only their metadata: coverage never reads the pixels.
+_NO_PIXELS = np.empty((0, 0, 3), dtype=np.uint8)
 
 
 def _no_rejections() -> list[Rejection]:
@@ -110,8 +115,9 @@ class SurveyExecutive:
         self._lock = threading.RLock()
         self._inbox_lock = threading.Lock()
         self._inbox: list[ImageMessage] = []
-        # Closed once the survey is final: nothing ticks after that.
-        self._inbox_closed = False
+        # Open only while the survey runs: before start and after the end
+        # nothing would ever read it.
+        self._inbox_closed = True
 
         self._state = SurveyState.PLANNING
         self._abort_reason: str | None = None
@@ -121,11 +127,11 @@ class SurveyExecutive:
         self._anchor: Coordinate | None = None
         self._coverage: CoverageMap | None = None
         self._unnamed_photos = 0
-        # Photo keys are "drone_id/image_id": image IDs are file names, and
-        # two drones can use the same ones.
+        # Photo keys are (drone_id, image_id) tuples: image IDs are file
+        # names, and two drones can use the same ones.
         self._received_keys: set[tuple[str, str]] = set()
         self._rejected_keys: set[tuple[str, str]] = set()
-        self._gaps_remaining = 0
+        self._gaps_remaining: int | None = None
         self._gaps_unplanned = 0
         self._fully_covered = False
 
@@ -163,10 +169,10 @@ class SurveyExecutive:
             except (ValueError, PlanningError) as error:
                 self._abort_locked(f"refused to start: {error}")
                 raise
-            # Photos queued before the survey started belong to no round.
-            self._take_inbox()
             self._load(routes)
             self._state = SurveyState.SURVEYING
+            with self._inbox_lock:
+                self._inbox_closed = False
             logger.info(
                 "survey %s: %d missions for %d drones",
                 self._request.survey_id,
@@ -176,14 +182,14 @@ class SurveyExecutive:
 
     def on_photo(self, message: ImageMessage) -> None:
         """
-        Queues a photo for the next tick. Safe from any thread. Photos sent
-        once the survey is final are dropped, since nothing ticks any more.
+        Queues a photo's metadata for the next tick. Safe from any thread.
+        Photos sent before ``start`` or once the survey is final are dropped.
         """
 
         # Only the inbox lock, so a long tick can't block the photo source.
         with self._inbox_lock:
             if not self._inbox_closed:
-                self._inbox.append(message)
+                self._inbox.append(replace(message, img=_NO_PIXELS))
 
     def tick(self) -> None:
         """
@@ -193,7 +199,6 @@ class SurveyExecutive:
 
         with self._lock:
             if self._state not in (SurveyState.SURVEYING, SurveyState.RESHOOTING):
-                self._take_inbox()  # photos after the end are dropped
                 return
             self._take_photos()
             self._take_rejections()
@@ -393,7 +398,9 @@ class SurveyRunner:
     """
     Calls ``executive.tick()`` at a fixed rate on its own thread until the
     survey is final or ``stop()`` is called. An error in a tick aborts the
-    survey rather than leaving drones half-commanded.
+    survey rather than leaving drones half-commanded, and so does ``stop()``:
+    nothing would tick it afterwards. The thread is a daemon, so a runner
+    that is never stopped can't keep the process alive.
     """
 
     def __init__(self, executive: SurveyExecutive, rate_hz: float = 2.0) -> None:
@@ -410,10 +417,17 @@ class SurveyRunner:
         if self._executive.state is SurveyState.PLANNING:
             # It would tick a survey that never starts, forever.
             raise RuntimeError("start the survey before the runner")
-        self._thread = threading.Thread(target=self._run, name="survey-executive")
+        self._thread = threading.Thread(
+            target=self._run, name="survey-executive", daemon=True
+        )
         self._thread.start()
 
     def stop(self) -> None:
+        """
+        Stops ticking and aborts the survey if it is not already final.
+        """
+
+        self._executive.abort("runner stopped")
         self._stop.set()
         if self._thread is not None:
             self._thread.join()

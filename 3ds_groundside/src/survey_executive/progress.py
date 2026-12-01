@@ -61,7 +61,8 @@ class SurveyProgress:
     missions_done: int
     missions_total: int
     missions_unassigned: int
-    gaps_remaining: int
+    # None until the first round is flown and checked for gaps.
+    gaps_remaining: int | None
     gaps_unplanned: int = 0  # gaps the planner refused in the last reshoot
     abort_reason: str | None = None
     drones: list[DroneProgress] = field(default_factory=list)
