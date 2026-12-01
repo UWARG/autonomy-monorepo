@@ -114,3 +114,122 @@ with an empty list for a drone without a pass. Invalid requests return
   turn arc) and is configurable via `ScanRequest.turn_penalty_m`.
 - **Spherical Earth model.** Local east/north projection uses the IUGG mean
   Earth radius; accurate to sub-meter over scan-scale regions.
+
+## Deconfliction
+
+Checks planned drone paths before flight and reports every place where two
+drones would come closer than a minimum separation distance.
+
+### Usage
+
+```python
+from deconfliction import find_conflicts
+
+paths = {
+    "drone_1": [Coordinate(lat, lon, alt), ...],  # current position, then setpoints
+    "drone_2": [Coordinate(lat, lon, alt)],       # one point = hovering
+}
+
+conflicts = find_conflicts(paths, min_separation_m=5.0)
+
+for c in conflicts:
+    c.drone_a, c.segment_a     # first drone and which leg (0 = first leg)
+    c.drone_b, c.segment_b     # second drone and which leg
+    c.point_a, c.point_b       # closest points on each leg, as Coordinates
+    c.distance_m               # how close they get
+```
+
+An empty list means every pair of paths stays at least `min_separation_m` apart.
+
+### How it works
+
+1. **Local coordinates** — all setpoints are converted to east/north meters
+   around a shared anchor, so distances are plain Euclidean.
+2. **Legs** — consecutive setpoints become straight segments. A drone with one
+   setpoint becomes a zero-length segment so it is still checked.
+3. **Sweep and prune** — segments are sorted by their west edge and swept from
+   west to east. Each segment is only compared with "active" segments whose
+   east/west and north/south ranges come within `min_separation_m` of it.
+4. **Exact check** — surviving pairs get the exact segment-to-segment distance:
+   0 if they cross, otherwise the closest endpoint-to-segment distance.
+
+This finds the same conflicts as checking every pair of segments (tested
+against a brute-force reference on 200 random scenarios), but skips pairs that
+are obviously far apart.
+
+### Package layout
+
+| File | Responsibility |
+|---|---|
+| `geometry.py` | orientation test, closest points between segments, path to segments |
+| `conflicts.py` | `find_conflicts` (sweep and prune + exact check) |
+
+### Assumptions and limitations
+
+- **Horizontal only.** Altitude is ignored, so drones stacked at different
+  heights are still flagged. This is conservative.
+- **No timing.** Paths are compared as shapes. Two drones that cross the same
+  spot minutes apart are reported as a conflict.
+- **A drone's own legs are never compared** with each other.
+- **Complexity.** With S segments in total: O(S log S) to sort, plus the exact
+  checks on nearby pairs. If every segment overlaps every other east/west, it
+  degrades to O(S²), the same as brute force.
+
+## Lloyd's algorithm (even drone spacing)
+
+Spreads a swarm evenly over a region with Lloyd's algorithm (Voronoi
+relaxation). Each step gives every drone the part of the region closer to it
+than to any other drone (its Voronoi cell, clipped to the region) and moves the
+drone to that cell's centroid. Repeating this converges to a centroidal Voronoi
+tessellation: every drone ends up in the middle of a similar share of the area.
+
+### Usage
+
+```python
+from lloyd import coverage_cost, lloyd_relax, lloyd_step
+
+positions = {1: Coordinate(lat, lon, alt), 2: Coordinate(lat, lon, alt), ...}
+boundary = [Coordinate(lat, lon, 0.0), ...]  # ordered GPS vertices, >= 3
+
+next_positions = lloyd_step(positions, boundary)  # {drone_id: Coordinate}
+
+result = lloyd_relax(positions, boundary, max_iterations=100, tolerance_m=0.1)
+result.positions    # final {drone_id: Coordinate}
+result.iterations   # steps taken
+result.converged    # True once no drone moved more than tolerance_m
+result.history      # input positions, then the positions after every step
+
+coverage_cost(positions, boundary)  # mean squared distance (m^2) to the nearest drone
+```
+
+`lloyd_step` is one step, for re-planning while drones fly; `lloyd_relax`
+repeats it until the drones stop moving. Drone ids are kept and every drone
+keeps its own altitude.
+
+### Assumptions and limitations
+
+- **Uniform importance.** Every part of the region counts the same; there is
+  no density weighting yet.
+- **Even spacing, not equal areas.** Lloyd's algorithm minimises the mean
+  squared distance to the nearest drone. Drones end up evenly spaced, but cell
+  areas can still differ (e.g. 6 drones in a square can settle with the
+  largest cell up to about 1.8x the smallest, depending on where they start).
+  Splitting work into equal shares is a different problem.
+- **Convergence is gradual.** Big moves happen in the first few steps, then
+  steps shrink; use `tolerance_m` and `max_iterations` to trade precision for
+  time.
+- **Planar.** Positions are projected to local east/north metres around the
+  boundary centroid (same helpers as orthomosaic planning); altitude is ignored
+  when splitting the region.
+- **Concave regions.** A cell cut by the boundary can have its centroid outside
+  it; the drone then goes to the nearest point of its own cell, so it always
+  stays inside the region. Spacing in concave regions is even locally, but the
+  result depends on the start (Lloyd's algorithm finds a local optimum).
+- **Drones outside the region** are pulled back to its nearest point, kept
+  at least 2 m from the other drones (closer only if the region is too small
+  for that).
+- **Supported boundaries** are the same as orthomosaic planning: simple
+  polygons without holes. Two drones closer than 1 mm are rejected with
+  `ValueError`, since there is no boundary between them.
+- **No collision avoidance.** The output is a target per drone; flying there
+  safely is up to the path planner.
