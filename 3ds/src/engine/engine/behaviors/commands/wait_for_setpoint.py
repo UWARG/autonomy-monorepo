@@ -6,7 +6,7 @@ import py_trees
 import rclpy.node
 from airside_interfaces.msg import Coordinate as CoordinateMsg
 from engine import blackboard_keys
-from engine.constants import SETPOINT_MIN_ALTITUDE_M
+from engine.constants import SETPOINT_MIN_ALTITUDE_M, TRANSIT_SPEED_M_S
 from engine.ground_log import send_to_ground
 from utils.src.types import Coordinate
 
@@ -48,6 +48,9 @@ class WaitForSetpoint(py_trees.behaviour.Behaviour):
         self.blackboard.register_key(
             key=blackboard_keys.CURRENT_WAYPOINT, access=py_trees.common.Access.WRITE
         )
+        self.blackboard.register_key(
+            key=blackboard_keys.CURRENT_WAYPOINT_SPEED, access=py_trees.common.Access.WRITE
+        )
 
     def setup(self, **kwargs: rclpy.node.Node) -> None:
         self._node = kwargs["node"]
@@ -83,6 +86,7 @@ class WaitForSetpoint(py_trees.behaviour.Behaviour):
 
         setpoint = self._pending.popleft()
         self.blackboard.set(blackboard_keys.CURRENT_WAYPOINT, setpoint)
+        self.blackboard.set(blackboard_keys.CURRENT_WAYPOINT_SPEED, TRANSIT_SPEED_M_S)
         self._node.get_logger().info(f"{self.name}: next setpoint {setpoint}")
         send_to_ground(self._node, f"ENG: flying to setpoint {setpoint}")
         return py_trees.common.Status.SUCCESS

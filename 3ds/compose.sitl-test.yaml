@@ -81,5 +81,7 @@ services:
       - no:cacheprovider
       - --ignore=src/engine/test/sitl_mission_test.py
       - src/engine/test/test_setpoints.py
+      - src/engine/test/test_fly_to_waypoint.py
       - src/camera/test/test_photo_log.py
+      - src/navigation/test/test_speed_limits.py
     restart: "no"
