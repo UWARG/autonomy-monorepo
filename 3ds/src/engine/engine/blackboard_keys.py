@@ -7,3 +7,6 @@ LAUNCH_POINT = "launch_point"
 
 # The waypoint currently being flown to (a received setpoint, or the launch point)
 CURRENT_WAYPOINT = "current_waypoint"
+
+# The Fence loaded from config/geofence.yaml, used for validation and recovery
+GEOFENCE = "geofence"

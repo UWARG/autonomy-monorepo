@@ -116,6 +116,21 @@ avoidance.
 | `/position_controller/target` | `airside_interfaces/Coordinate` | subscribe | Target `lat`, `lon` and relative `alt` (m) |
 | `/mavros/setpoint_raw/global` | `mavros_msgs/GlobalPositionTarget` | publish | Position-only GUIDED setpoint, relative-altitude frame |
 
+### Safety monitor
+
+The independent `safety_monitor` node watches the geofence outside the 2 Hz
+behavior tree. On a real breach it latches a stop verdict, flies the drone back
+inside the fence, and clears the verdict only after the drone stays clear. The
+tree's `CheckSafetyStop` guard consumes that verdict and prevents the rest of
+the mission tree from running, without resetting mission progress.
+
+| Topic | Type | Direction | Purpose |
+|---|---|---|---|
+| `/safety/critical_stop` | `std_msgs/Bool` | publish/subscribe | Latched critical stop verdict |
+| `/position_controller/target` | `airside_interfaces/Coordinate` | publish | Recovery target while stopped |
+
+Near-fence warnings stay in the tree and never stop the mission.
+
 ### Photos
 
 Each camera node start creates `$PHOTO_DATA_DIR/run_<YYYY-MM-DDTHH-MM-SS>/`
