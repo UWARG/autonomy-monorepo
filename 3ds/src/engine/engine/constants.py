@@ -49,3 +49,10 @@ TAKEOFF_ALTITUDE_TOLERANCE_M = 1.0
 
 # Relative altitude (meters) to fly back to the launch point at before landing.
 RETURN_ALTITUDE_M = 10.0
+
+
+# Horizontal speed (m/s) to fly to mission setpoints at.
+TRANSIT_SPEED_M_S = 5.0
+
+# Horizontal speed (m/s) to fly back to the launch point at.
+RETURN_SPEED_M_S = 5.0

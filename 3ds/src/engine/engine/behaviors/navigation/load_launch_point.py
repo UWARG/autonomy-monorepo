@@ -3,7 +3,7 @@ from __future__ import annotations
 import py_trees
 import rclpy.node
 from engine import blackboard_keys
-
+from engine.constants import RETURN_SPEED_M_S
 
 class LoadLaunchPoint(py_trees.behaviour.Behaviour):
     """
@@ -23,6 +23,9 @@ class LoadLaunchPoint(py_trees.behaviour.Behaviour):
         self.blackboard.register_key(
             key=blackboard_keys.CURRENT_WAYPOINT, access=py_trees.common.Access.WRITE
         )
+        self.blackboard.register_key(
+            key=blackboard_keys.CURRENT_WAYPOINT_SPEED, access=py_trees.common.Access.WRITE
+        )
 
     def setup(self, **kwargs: rclpy.node.Node) -> None:
         self._node = kwargs["node"]
@@ -37,6 +40,7 @@ class LoadLaunchPoint(py_trees.behaviour.Behaviour):
             return py_trees.common.Status.FAILURE
 
         self.blackboard.set(blackboard_keys.CURRENT_WAYPOINT, launch_point)
+        self.blackboard.set(blackboard_keys.CURRENT_WAYPOINT_SPEED, RETURN_SPEED_M_S)
         self._node.get_logger().info(
             f"{self.name}: returning to launch point {launch_point}"
         )
