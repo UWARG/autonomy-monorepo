@@ -11,18 +11,27 @@ from __future__ import annotations
 
 import rclpy
 import rclpy.node
-from airside_interfaces.msg import Coordinate
 from mavros_msgs.msg import GlobalPositionTarget
+
+from airside_interfaces.msg import PositionTarget
+from navigation.speed_limits import resolve_speed
 
 
 class PositionController(rclpy.node.Node):
     """
-    Forwards every ``Coordinate`` target (lat, lon, relative alt) to
-    ``mavros/setpoint_raw/global`` as a position-only setpoint.
+    Forwards every ``PositionTarget`` (lat, lon, relative alt, horizontal speed)
+    to ``mavros/setpoint_raw/global`` as a position-only setpoint. Requested
+    speeds are clamped to the ``min_speed_m_s``/``max_speed_m_s`` parameters,
+    with a warning when a request is clamped.
     """
 
     TARGET_TOPIC = "position_controller/target"
     SETPOINT_TOPIC = "mavros/setpoint_raw/global"
+
+    # Default limits for the min_speed_m_s/max_speed_m_s parameters (m/s)
+    DEFAULT_MIN_SPEED_M_S = 1.0
+    DEFAULT_MAX_SPEED_M_S = 10.0
+    CLAMP_WARNING_THROTTLE_S = 5.0
 
     # Position-only setpoint: ignores velocity, acceleration and yaw fields
     TYPE_MASK = (
@@ -39,13 +48,29 @@ class PositionController(rclpy.node.Node):
     def __init__(self) -> None:
         super().__init__("position_controller")
 
+        self._min_speed_m_s = float(
+            self.declare_parameter("min_speed_m_s", self.DEFAULT_MIN_SPEED_M_S).value
+        )
+        self._max_speed_m_s = float(
+            self.declare_parameter("max_speed_m_s", self.DEFAULT_MAX_SPEED_M_S).value
+        )
+
+        if not 0.0 < self._min_speed_m_s <= self._max_speed_m_s:
+            self.get_logger().error(
+                f"Invalid speed limits min={self._min_speed_m_s} m/s "
+                f"max={self._max_speed_m_s} m/s; using defaults "
+                f"{self.DEFAULT_MIN_SPEED_M_S}-{self.DEFAULT_MAX_SPEED_M_S} m/s."
+            )
+            self._min_speed_m_s = self.DEFAULT_MIN_SPEED_M_S
+            self._max_speed_m_s = self.DEFAULT_MAX_SPEED_M_S
+
         self._setpoint_pub = self.create_publisher(
             msg_type=GlobalPositionTarget,
             topic=self.SETPOINT_TOPIC,
             qos_profile=10,
         )
         self._target_sub = self.create_subscription(
-            msg_type=Coordinate,
+            msg_type=PositionTarget,
             topic=self.TARGET_TOPIC,
             callback=self._target_callback,
             qos_profile=10,
@@ -56,18 +81,32 @@ class PositionController(rclpy.node.Node):
             f"to '{self.SETPOINT_TOPIC}'."
         )
 
-    def _target_callback(self, target: Coordinate) -> None:
+    def _target_callback(self, target: PositionTarget) -> None:
+        speed_m_s, was_clamped = resolve_speed(
+            target.speed, self._min_speed_m_s, self._max_speed_m_s
+        )
+        if was_clamped:
+            self.get_logger().warning(
+                f"Requested speed {target.speed:.2f} m/s outside "
+                f"[{self._min_speed_m_s}, {self._max_speed_m_s}] m/s; "
+                f"clamped to {speed_m_s:.2f} m/s.",
+                throttle_duration_sec=self.CLAMP_WARNING_THROTTLE_S,
+            )
+
+        coordinate = target.coordinate
         setpoint = GlobalPositionTarget()
         setpoint.header.stamp = self.get_clock().now().to_msg()
         setpoint.coordinate_frame = GlobalPositionTarget.FRAME_GLOBAL_REL_ALT
         setpoint.type_mask = self.TYPE_MASK
-        setpoint.latitude = target.lat
-        setpoint.longitude = target.lon
-        setpoint.altitude = target.alt
+        setpoint.latitude = coordinate.lat
+        setpoint.longitude = coordinate.lon
+        setpoint.altitude = coordinate.alt
         self._setpoint_pub.publish(setpoint)
 
+        speed_text = "default" if speed_m_s is None else f"{speed_m_s:.1f}m/s"
         self.get_logger().debug(
-            f"Setpoint lat={target.lat:.7f} lon={target.lon:.7f} alt={target.alt:.1f}m"
+            f"Setpoint lat={coordinate.lat:.7f} lon={coordinate.lon:.7f} "
+            f"alt={coordinate.alt:.1f}m speed={speed_text}"
         )
 
 
