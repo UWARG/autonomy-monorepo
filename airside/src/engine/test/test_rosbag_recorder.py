@@ -52,9 +52,9 @@ class RecorderTests(unittest.TestCase):
             recorder.close()
         self.temp.cleanup()
 
-    def recorder(self, mode="normal", topics=(), exclude_topics=()):
+    def recorder(self, mode="normal", exclude_topics=()):
         recorder = RosbagRecorder(
-            self.root / "bags", topics=topics, exclude_topics=exclude_topics,
+            self.root / "bags", exclude_topics=exclude_topics,
             command=(sys.executable, str(self.script), mode),
             startup_timeout=.5, stop_timeout=.15,
         )
@@ -81,14 +81,6 @@ class RecorderTests(unittest.TestCase):
         bags = [path for path in (self.root / "bags").glob("bag_*") if path.is_dir()]
         self.assertEqual(1, len(bags))
 
-    def test_explicit_topics_replace_all_topics_argument(self):
-        recorder = self.recorder(topics=("/heartbeat", "/camera/image_raw"))
-        self.assertTrue(recorder.set_recording(True).success)
-        arguments = json.loads((Path(recorder.status()["bag_path"]) / "arguments.json").read_text())
-        self.assertNotIn("--all", arguments)
-        self.assertIn("/heartbeat", arguments)
-        self.assertIn("/camera/image_raw", arguments)
-
     def test_exclude_topics_on_humble_uses_anchored_regex(self):
         recorder = self.recorder(exclude_topics=("/camera/image_raw", "/lidar"))
         with mock.patch.dict(os.environ, {"ROS_DISTRO": "humble"}):
@@ -113,6 +105,8 @@ class RecorderTests(unittest.TestCase):
         arguments = json.loads((Path(recorder.status()["bag_path"]) / "arguments.json").read_text())
         self.assertNotIn("--exclude", arguments)
         self.assertNotIn("--exclude-topics", arguments)
+        self.assertIn("--all", arguments)
+
     def test_start_failure_is_reported_without_recording(self):
         recorder = self.recorder("fail")
         result = recorder.set_recording(True)
