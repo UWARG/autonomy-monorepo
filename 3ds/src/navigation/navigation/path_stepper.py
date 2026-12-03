@@ -1,3 +1,10 @@
+"""
+Pure-Python path-following stepper for the 3DS position controller.
+
+Converts GPS waypoints into a local ENU spline via ``cubic_spline_guidance``,
+projects the drone's current position onto the path, and returns a moving
+lookahead GPS coordinate.
+"""
 from __future__ import annotations
 
 import bisect
@@ -11,6 +18,8 @@ def _distance_3d(a: tuple[float, float, float], b: tuple[float, float, float]) -
     return math.sqrt((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2 + (b[2] - a[2]) ** 2)
 
 class PathStepper:
+    """Tracks GPS waypoints with a moving 
+    lookahead point clamped to the final target."""
     def __init__(self, waypoints: list[Coordinate]) -> None:
         self._anchor = waypoints[0]
         self._final_target = waypoints[-1]
@@ -50,7 +59,9 @@ class PathStepper:
             proj_e = a[0] + t * ab_e
             proj_n = a[1] + t * ab_n
             proj_u = a[2] + t * ab_u
-            dist_sq = ((point[0] - proj_e) ** 2 + (point[1] - proj_n) ** 2 + (point[2] - proj_u) ** 2)
+            dist_sq = (
+                (point[0] - proj_e) ** 2 + (point[1] - proj_n) ** 2 + (point[2] - proj_u) ** 2
+            )
 
             if dist_sq < best_dist_sq:
                 best_dist_sq = dist_sq

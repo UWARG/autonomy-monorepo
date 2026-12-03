@@ -9,20 +9,39 @@ avoidance) without touching the behaviors.
 
 from __future__ import annotations
 
+import math
+
 import rclpy
-import rclpy.node
+import rclpy.node 
+from rclpy.qos import qos_profile_sensor_data
 from airside_interfaces.msg import Coordinate
-from mavros_msgs.msg import GlobalPositionTarget
+from mavros_msgs.msg import GlobalPositionTarget, State
+from sensor_msgs.msg import NavSatFix
+from std_msgs.msg import Float64
+
+from navigation.path_stepper import PathStepper
+from utils.src.types import Coordinate as UtilsCoordinate
+
 
 
 class PositionController(rclpy.node.Node):
     """
-    Forwards every ``Coordinate`` target (lat, lon, relative alt) to
-    ``mavros/setpoint_raw/global`` as a position-only setpoint.
+    Steps along each ``Coordinate`` target leg using a moving lookahead point
+    and publishes position-only setpoints to ``mavros/setpoint_raw/global``.
+
+    Setting ``lookahead_distance_m`` to ``0`` disables stepping and forwards
+    targets directly. Stepping holds whenever the vehicle is not in ``GUIDED``
+    mode or lacks a valid GPS fix and relative altitude.
     """
 
     TARGET_TOPIC = "position_controller/target"
     SETPOINT_TOPIC = "mavros/setpoint_raw/global"
+    GLOBAL_POSITION_TOPIC = "mavros/global_position/global"
+    REL_ALT_TOPIC = "mavros/global_position/rel_alt"
+    STATE_TOPIC = "mavros/state"
+    GUIDED_MODE = "GUIDED"
+    DEFAULT_LOOKAHEAD_DISTANCE_M = 5.0
+    DEFAULT_STEP_RATE_HZ = 10.0
 
     # Position-only setpoint: ignores velocity, acceleration and yaw fields
     TYPE_MASK = (
@@ -39,6 +58,48 @@ class PositionController(rclpy.node.Node):
     def __init__(self) -> None:
         super().__init__("position_controller")
 
+        self.declare_parameter(
+            "lookahead_distance_m", self.DEFAULT_LOOKAHEAD_DISTANCE_M
+        )
+
+        self.declare_parameter(
+            "step_rate_hz", self.DEFAULT_STEP_RATE_HZ
+        )
+
+        self._lookahead_m = float(self.get_parameter("lookahead_distance_m").value)
+
+        self._step_rate_hz = float(self.get_parameter("step_rate_hz").value)
+        if self._step_rate_hz <= 0.0:
+            raise ValueError("step_rate_hz must be positive")
+
+        self._latest_fix: NavSatFix | None = None
+        self._latest_rel_alt_m: float | None = None
+        self._latest_state: State | None = None
+        self._active_target: UtilsCoordinate | None = None
+        self._stepper: PathStepper | None = None
+        self._step_timer = self.create_timer(
+            timer_period_sec=1.0 / self._step_rate_hz,
+            callback=self._step_timer_callback,
+        )
+
+        self._fix_sub = self.create_subscription(
+            msg_type=NavSatFix,
+            topic=self.GLOBAL_POSITION_TOPIC,
+            callback=self._fix_callback,
+            qos_profile=qos_profile_sensor_data,
+        )
+        self._rel_alt_sub = self.create_subscription(
+            msg_type=Float64,
+            topic=self.REL_ALT_TOPIC,
+            callback=self._rel_alt_callback,
+            qos_profile=qos_profile_sensor_data,
+        )
+        self._state_sub = self.create_subscription(
+            msg_type=State,
+            topic=self.STATE_TOPIC,
+            callback=self._state_callback,
+            qos_profile=10,
+        )
         self._setpoint_pub = self.create_publisher(
             msg_type=GlobalPositionTarget,
             topic=self.SETPOINT_TOPIC,
@@ -52,11 +113,37 @@ class PositionController(rclpy.node.Node):
         )
 
         self.get_logger().info(
-            f"Position controller ready - forwarding '{self.TARGET_TOPIC}' "
-            f"to '{self.SETPOINT_TOPIC}'."
+            f"Position controller ready - target='{self.TARGET_TOPIC}', "
+            f"setpoint='{self.SETPOINT_TOPIC}', "
+            f"lookahead={self._lookahead_m:.1f}m, rate={self._step_rate_hz:.1f}Hz."
         )
 
-    def _target_callback(self, target: Coordinate) -> None:
+    def _fix_callback(self, msg: NavSatFix) -> None:
+        self._latest_fix = msg
+
+    def _rel_alt_callback(self, msg: Float64) -> None:
+        self._latest_rel_alt_m = msg.data
+
+    def _state_callback(self, msg: State) -> None:
+        self._latest_state = msg
+
+    def _current_position(self) -> UtilsCoordinate | None:
+        if self._latest_fix is None or self._latest_rel_alt_m is None:
+            return None
+        lat = self._latest_fix.latitude
+        lon = self._latest_fix.longitude
+        alt = self._latest_rel_alt_m
+        if not (math.isfinite(lat) and math.isfinite(lon) and math.isfinite(alt)):
+            return None
+        return UtilsCoordinate(lat=lat, lon=lon, alt=alt)
+    
+    def _is_guided(self) -> bool:
+        return (
+            self._latest_state is not None
+            and self._latest_state.mode == self.GUIDED_MODE
+        )
+
+    def _publish_setpoint(self, target: UtilsCoordinate) -> None:
         setpoint = GlobalPositionTarget()
         setpoint.header.stamp = self.get_clock().now().to_msg()
         setpoint.coordinate_frame = GlobalPositionTarget.FRAME_GLOBAL_REL_ALT
@@ -69,6 +156,47 @@ class PositionController(rclpy.node.Node):
         self.get_logger().debug(
             f"Setpoint lat={target.lat:.7f} lon={target.lon:.7f} alt={target.alt:.1f}m"
         )
+
+    def _build_stepper(
+        self, start: UtilsCoordinate, target: UtilsCoordinate
+    ) -> PathStepper | None:
+        try:
+            return PathStepper([start, target])
+        except ValueError:
+            # Start and target are effectively the same spot (< 1e-6 m apart)
+            return None
+        
+    def _target_callback(self, target: Coordinate) -> None:
+        target_coord = UtilsCoordinate(lat=target.lat, lon=target.lon, alt=target.alt)
+        if self._lookahead_m <= 0.0:
+            self._publish_setpoint(target_coord)
+            return
+        if target_coord == self._active_target:
+            return
+        self._active_target = target_coord
+        self._stepper = None
+        current_pos = self._current_position()
+        if current_pos is not None:
+            self._stepper = self._build_stepper(current_pos, target_coord)
+
+    def _step_timer_callback(self) -> None:
+        if self._lookahead_m <= 0.0 or self._active_target is None:
+            return
+        if not self._is_guided():
+            return
+
+        current_pos = self._current_position()
+        if current_pos is None:
+            return
+
+        if self._stepper is None:
+            self._stepper = self._build_stepper(current_pos, self._active_target)
+            if self._stepper is None:
+                self._publish_setpoint(self._active_target)
+                return
+        
+        next_setpoint = self._stepper.step(current_pos, self._lookahead_m)
+        self._publish_setpoint(next_setpoint)
 
 
 def main(args: list[str] | None = None) -> None:
