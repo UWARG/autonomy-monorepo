@@ -89,7 +89,11 @@ class OakD(AbstractCamera):
             return None
 
         try:
-            data = self._imu_queue.get()
+            data = self._imu_queue.tryGet()
+
+            if data is None:
+                return None
+
             packet = data.packets[-1]
             accel = packet.acceleroMeter
             gyro = packet.gyroscope
