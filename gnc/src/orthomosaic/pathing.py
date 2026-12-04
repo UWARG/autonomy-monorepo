@@ -20,6 +20,7 @@ from utils.src.types import Coordinate
 
 from .decompose import HORIZONTAL, decompose_polygon, order_cells, validate_polygon
 from .footprint import (
+    blur_limited_speed,
     derive_altitude,
     ground_footprint,
     ground_sample_distance,
@@ -39,6 +40,8 @@ class _SurveySweep:
     anchor: Coordinate
     altitude_m: float
     achieved_gsd_m: float
+    blur_limited_speed_m_s: float | None
+    max_survey_speed_m_s: float | None
     params: SweepParams
     angle_deg: float
     cells: list[SweepResult]
@@ -78,6 +81,8 @@ def plan_orthomosaic_path(request: ScanRequest) -> ScanPlan:
         estimated_path_length_m=path_length(path),
         estimated_turn_count=_count_turns(survey.cells),
         photo_count=len(capture),
+        blur_limited_speed_m_s=survey.blur_limited_speed_m_s,
+        max_survey_speed_m_s=survey.max_survey_speed_m_s,
     )
 
 
@@ -94,6 +99,10 @@ def _plan_sweep(request: ScanRequest) -> _SurveySweep:
     altitude = derive_altitude(request.camera, request.target_gsd_m)
     width, length = ground_footprint(altitude, request.camera)
     gsd_x, gsd_y = ground_sample_distance(altitude, request.camera)
+    max_airframe_speed = request.max_airframe_speed_m_s
+    if not (math.isfinite(max_airframe_speed) and max_airframe_speed > 0.0):
+        raise ValueError("max_airframe_speed_m_s must be finite and positive")
+    blur_speed = blur_limited_speed(gsd_y, request.camera)
     capture_spacing, line_spacing = spacings(
         width, length, request.forward_overlap, request.side_overlap
     )
@@ -127,6 +136,10 @@ def _plan_sweep(request: ScanRequest) -> _SurveySweep:
         anchor=anchor,
         altitude_m=altitude,
         achieved_gsd_m=max(gsd_x, gsd_y),
+        blur_limited_speed_m_s=blur_speed,
+        max_survey_speed_m_s=(
+            min(blur_speed, max_airframe_speed) if blur_speed is not None else None
+        ),
         params=params,
         angle_deg=best_angle,
         cells=best_cells,
