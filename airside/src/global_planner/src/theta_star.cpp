@@ -205,7 +205,7 @@ std::vector<octomap::point3d> ThetaStar::plan(
   if (start.z() > config_.max_altitude || goal.z() > config_.max_altitude ||
     !isFree(start, map) || !isFreeSafe(goal, config_.safety_margin, map))
   {
-    return{}
+    return{};
   }
 
   std::vector<PathNode> nodes;
