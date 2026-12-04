@@ -40,8 +40,8 @@ class _SurveySweep:
     anchor: Coordinate
     altitude_m: float
     achieved_gsd_m: float
-    blur_limited_speed_m_s: float
-    max_survey_speed_m_s: float
+    blur_limited_speed_m_s: float | None
+    max_survey_speed_m_s: float | None
     params: SweepParams
     angle_deg: float
     cells: list[SweepResult]
@@ -137,7 +137,9 @@ def _plan_sweep(request: ScanRequest) -> _SurveySweep:
         altitude_m=altitude,
         achieved_gsd_m=max(gsd_x, gsd_y),
         blur_limited_speed_m_s=blur_speed,
-        max_survey_speed_m_s=min(blur_speed, max_airframe_speed),
+        max_survey_speed_m_s=(
+            min(blur_speed, max_airframe_speed) if blur_speed is not None else None
+        ),
         params=params,
         angle_deg=best_angle,
         cells=best_cells,

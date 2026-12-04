@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 
 import pytest
 from shapely.geometry import Point, Polygon
@@ -286,3 +287,15 @@ def test_plan_rejects_invalid_airframe_speed(speed):
     boundary = enu_rect_boundary(200.0, 50.0)
     with pytest.raises(ValueError, match="max_airframe_speed_m_s"):
         plan_orthomosaic_path(make_request(boundary, max_airframe_speed_m_s=speed))
+
+
+def test_plan_reports_no_speed_without_exposure():
+    camera = replace(ARDUCAM, exposure_time_s=None)
+    boundary = enu_rect_boundary(200.0, 50.0)
+    plan = plan_orthomosaic_path(make_request(boundary))
+    plan_without_exposure = plan_orthomosaic_path(
+        ScanRequest(boundary=boundary, camera=camera, target_gsd_m=0.03)
+    )
+    assert plan_without_exposure.blur_limited_speed_m_s is None
+    assert plan_without_exposure.max_survey_speed_m_s is None
+    assert plan_without_exposure.capture_waypoints == plan.capture_waypoints

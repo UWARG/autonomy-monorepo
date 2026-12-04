@@ -63,7 +63,6 @@ def test_square_camera_symmetric_altitude():
         image_height_px=640,
         horizontal_fov_rad=math.radians(60),
         vertical_fov_rad=math.radians(60),
-        exposure_time_s=0.002,
     )
     assert derive_altitude(camera, 0.02) == pytest.approx(
         0.02 * 640 / (2.0 * math.tan(math.radians(30)))
@@ -80,13 +79,13 @@ def test_derive_altitude_rejects_nonpositive_gsd():
 @pytest.mark.parametrize(
     "camera",
     [
-        CameraSpec(0, 720, math.radians(80), math.radians(55), 0.002),
-        CameraSpec(-1, 720, math.radians(80), math.radians(55), 0.002),
-        CameraSpec(1280, 0, math.radians(80), math.radians(55), 0.002),
-        CameraSpec(1280, 720, 0.0, math.radians(55), 0.002),
-        CameraSpec(1280, 720, math.pi, math.radians(55), 0.002),
-        CameraSpec(1280, 720, math.radians(80), 0.0, 0.002),
-        CameraSpec(1280, 720, math.radians(80), math.pi, 0.002),
+        CameraSpec(0, 720, math.radians(80), math.radians(55)),
+        CameraSpec(-1, 720, math.radians(80), math.radians(55)),
+        CameraSpec(1280, 0, math.radians(80), math.radians(55)),
+        CameraSpec(1280, 720, 0.0, math.radians(55)),
+        CameraSpec(1280, 720, math.pi, math.radians(55)),
+        CameraSpec(1280, 720, math.radians(80), 0.0),
+        CameraSpec(1280, 720, math.radians(80), math.pi),
     ],
 )
 def test_ground_footprint_rejects_invalid_camera(camera):
@@ -128,3 +127,9 @@ def test_blur_fields_reject_invalid_values(field, value):
 def test_blur_limited_speed_rejects_invalid_gsd(gsd):
     with pytest.raises(ValueError):
         blur_limited_speed(gsd, ARDUCAM)
+
+
+def test_blur_limited_speed_is_none_without_exposure():
+    camera = replace(ARDUCAM, exposure_time_s=None)
+    assert ground_footprint(10.0, camera) == ground_footprint(10.0, ARDUCAM)
+    assert blur_limited_speed(0.02, camera) is None

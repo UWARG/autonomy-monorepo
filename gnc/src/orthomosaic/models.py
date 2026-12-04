@@ -15,7 +15,7 @@ class CameraSpec:
     image_height_px: int
     horizontal_fov_rad: float
     vertical_fov_rad: float
-    exposure_time_s: float
+    exposure_time_s: float | None = None
     allowed_blur_px: float = 0.5
 
 
@@ -59,5 +59,5 @@ class ScanPlan:
     estimated_path_length_m: float
     estimated_turn_count: int
     photo_count: int
-    blur_limited_speed_m_s: float
-    max_survey_speed_m_s: float
+    blur_limited_speed_m_s: float | None
+    max_survey_speed_m_s: float | None
