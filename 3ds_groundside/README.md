@@ -1,8 +1,5 @@
 # 3DS Groundside
 
-> [!WARNING]
-> This is a skeletal project and has no functionality yet.
-
 Groundside operator tooling for 3DS autonomy.
 
 ## Layout
@@ -19,6 +16,14 @@ Groundside operator tooling for 3DS autonomy.
 
 - `src/image_stitcher/`: builds an orthomosaic map from drone photos. See
   [its README](src/image_stitcher/README.md).
+
+## Preflight panel
+
+Run `warg run 3ds_groundside preflight` and open
+[localhost:8080](http://localhost:8080). Enter the drone's rosbridge URL
+(for example, `ws://192.168.1.10:9090`) and select **Connect**. Keep the
+panel open so it can reply to drone heartbeats. Once the flight controller
+reports that the vehicle is armed, the panel shows **IN FLIGHT**.
 
 ## Commands
 
