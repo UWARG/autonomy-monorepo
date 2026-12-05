@@ -52,18 +52,17 @@ def test_invalid_stream_configuration(timeout, min_hz):
 
 
 @pytest.mark.parametrize(
-    "present,enabled,health,armed,level",
+    "present,enabled,health,level",
     [
-        (0, 0, 0, False, STALE),
-        (PREARM_CHECK, 0, PREARM_CHECK, False, STALE),
-        (PREARM_CHECK, PREARM_CHECK, 0, False, ERROR),
-        (PREARM_CHECK, PREARM_CHECK, PREARM_CHECK, False, OK),
-        (PREARM_CHECK, PREARM_CHECK, PREARM_CHECK, True, ERROR),
-        (0, PREARM_CHECK, PREARM_CHECK, False, STALE),
+        (0, 0, 0, STALE),
+        (PREARM_CHECK, 0, PREARM_CHECK, STALE),
+        (PREARM_CHECK, PREARM_CHECK, 0, ERROR),
+        (PREARM_CHECK, PREARM_CHECK, PREARM_CHECK, OK),
+        (0, PREARM_CHECK, PREARM_CHECK, STALE),
     ],
 )
-def test_prearm_needs_positive_evidence(present, enabled, health, armed, level):
-    assert prearm_check(present, enabled, health, armed).level == level
+def test_prearm_needs_positive_evidence(present, enabled, health, level):
+    assert prearm_check(present, enabled, health).level == level
 
 
 @pytest.mark.parametrize(

@@ -17,6 +17,7 @@ from engine.preflight import (
     ERROR,
     OK,
     STALE,
+    WARN,
     Check,
     Stream,
     image_check,
@@ -60,8 +61,8 @@ class PreflightNode(Node):
         self._state = None
         self._status = None
         self._image_result = Check(STALE, "No image inspected")
-        self._last_image_inspection = -math.inf
         self._image_stamp = None
+        self._previous_image = None
         self._inputs = [
             self.create_subscription(
                 Empty,
@@ -70,7 +71,7 @@ class PreflightNode(Node):
                 qos_profile_sensor_data,
             ),
             self.create_subscription(
-                Image, "/camera/image_raw", self._on_image, qos_profile_sensor_data
+                Image, "/camera/preflight_image", self._on_image, qos_profile_sensor_data
             ),
             self.create_subscription(
                 State, "/mavros/state", self._on_state, qos_profile_sensor_data
@@ -85,6 +86,7 @@ class PreflightNode(Node):
         # These streams run continuously. Mission commands can be silent before flight.
         topics = [
             ("/heartbeat", Empty, 0.5),
+            ("/engine/heartbeat", Empty, 0.0),
             ("/mavros/global_position/global", NavSatFix, 1.0),
             ("/mavros/global_position/rel_alt", Float64, 1.0),
         ]
@@ -137,14 +139,12 @@ class PreflightNode(Node):
             self._status_stream.tick(monotonic())
 
     def _on_image(self, msg):
-        now = monotonic()
-        self._camera.tick(now)
-        if now - self._last_image_inspection < 0.5:
-            return
-        self._last_image_inspection = now
+        self._camera.tick(monotonic())
         self._image_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec / 1e9
+        data = bytes(msg.data)
+        image = (msg.width, msg.height, msg.step, msg.encoding, data)
         self._image_result = image_check(
-            msg.data,
+            data,
             msg.width,
             msg.height,
             msg.step,
@@ -152,6 +152,9 @@ class PreflightNode(Node):
             self._settings["camera_min_mean"],
             self._settings["camera_min_std"],
         )
+        if self._image_result.level == OK and image == self._previous_image:
+            self._image_result = Check(ERROR, "Camera repeating identical frames")
+        self._previous_image = image
 
     def _checks(self):
         now = monotonic()
@@ -173,12 +176,13 @@ class PreflightNode(Node):
         prearm = self._status_stream.check(now)
         if connection.level != OK:
             prearm = Check(STALE, "Waiting for live FCU connection")
+        elif self._state.armed:
+            prearm = Check(WARN, "Pre-arm checks paused while armed")
         elif prearm.level == OK:
             prearm = prearm_check(
                 self._status.sensors_present,
                 self._status.sensors_enabled,
                 self._status.sensors_health,
-                self._state.armed,
             )
         checks = {
             "groundstation": self._groundstation.check(now),
@@ -204,9 +208,13 @@ class PreflightNode(Node):
 
     def _report_readiness(self, stat):
         checks = self._results
-        summary = overall(checks)
+        in_flight = checks["fcu_connection"].level == OK and self._state.armed
+        summary = Check(WARN, "Vehicle armed") if in_flight else overall(checks)
+        ready = summary.level == OK
         stat.summary(ROS_LEVELS[summary.level], summary.message)
-        stat.add("ready", str(summary.level == OK).lower())
+        stat.add("ready", str(ready).lower())
+        state = "ready" if ready else "not_ready"
+        stat.add("state", "in_flight" if in_flight else state)
         for name, check in checks.items():
             stat.add(name, check.message)
         return stat

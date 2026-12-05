@@ -16,7 +16,6 @@ import SurveyWidget from './widgets/SurveyWidget';
 import LogWidget from './widgets/LogWidget';
 import MapWidget from './widgets/MapWidget';
 import HeaderStatus from './widgets/Header';
-import PreflightWidget from './widgets/PreflightWidget';
 
 type View = 'flight' | 'survey';
 
@@ -92,10 +91,6 @@ export default function App() {
           </div>
         </div>
       </header>
-
-      <div className="mx-auto w-full max-w-[1400px] shrink-0 px-5 pt-4">
-        <PreflightWidget />
-      </div>
 
       {/* Both stay mounted so switching views keeps capture history and form state. */}
       <div className={view === 'flight' ? 'contents' : 'hidden'}>

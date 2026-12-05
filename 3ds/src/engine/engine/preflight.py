@@ -44,9 +44,7 @@ class Stream:
         return Check(OK, "Fresh messages received")
 
 
-def prearm_check(present: int, enabled: int, health: int, armed: bool) -> Check:
-    if armed:
-        return Check(ERROR, "Already armed; preflight readiness applies while disarmed")
+def prearm_check(present: int, enabled: int, health: int) -> Check:
     if not (present & enabled & PREARM_CHECK):
         return Check(STALE, "FCU pre-arm check unavailable or disabled")
     if not health & PREARM_CHECK:
