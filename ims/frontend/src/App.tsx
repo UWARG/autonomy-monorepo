@@ -2,6 +2,7 @@
 //   Map + traffic (8, all rows)   Mission (4)
 //                                 Connection (4)
 //                                 Log (4, takes the remaining height)
+//   Session recording / replay (12)
 //
 // Survey view grid (lg): Capture (7)   Survey report (5)
 
@@ -12,6 +13,7 @@ import useMissionStatus, { type MissionStatusState } from './hooks/useMissionSta
 import CaptureWidget from './widgets/CaptureWidget';
 import ConnectionWidget from './widgets/ConnectionWidget';
 import MissionWidget from './widgets/MissionWidget';
+import SessionWidget from './widgets/SessionWidget';
 import SurveyWidget from './widgets/SurveyWidget';
 import LogWidget from './widgets/LogWidget';
 import MapWidget from './widgets/MapWidget';
@@ -31,7 +33,7 @@ function FlightView({ link, mission }: { link: LinkState; mission: MissionStatus
     <main
       className="mx-auto grid w-full max-w-[1400px] grid-cols-12 gap-4 px-5 py-4
                  lg:min-h-0 lg:flex-1 lg:overflow-y-auto
-                 lg:[grid-template-rows:auto_auto_minmax(160px,1fr)]"
+                 lg:[grid-template-rows:auto_auto_minmax(160px,1fr)_320px]"
     >
       <div className="col-span-12 h-[640px] min-h-0 lg:col-span-8 lg:col-start-1 lg:row-span-3 lg:row-start-1 lg:h-auto">
         <MapWidget traffic={traffic} />
@@ -44,6 +46,9 @@ function FlightView({ link, mission }: { link: LinkState; mission: MissionStatus
       </div>
       <div className="col-span-12 h-[260px] min-h-0 lg:col-span-4 lg:col-start-9 lg:row-start-3 lg:h-auto">
         <LogWidget />
+      </div>
+      <div className="col-span-12 h-[320px] min-h-0 lg:row-start-4 lg:h-auto">
+        <SessionWidget />
       </div>
     </main>
   );
