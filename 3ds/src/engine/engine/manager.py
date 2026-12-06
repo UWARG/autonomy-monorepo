@@ -16,6 +16,7 @@ from engine.behaviors.navigation.takeoff import Takeoff
 from engine.constants import TICK_PERIOD_MS, UNICODE_TREE_DEBUG
 from engine.subtrees.land import create_land_subtree
 from engine.subtrees.setpoints import create_setpoints_subtree
+from std_msgs.msg import Empty
 
 
 def create_root() -> py_trees.behaviour.Behaviour:
@@ -91,10 +92,14 @@ def main(args: list[str] | None = None) -> None:
         rclpy.try_shutdown()
         return
 
-    tree.tick_tock(period_ms=TICK_PERIOD_MS)
-
     try:
         if tree.node is not None:
+            heartbeat = tree.node.create_publisher(Empty, "/engine/heartbeat", 10)
+            # A stalled tree must stop sending heartbeats even if its node is still alive.
+            tree.tick_tock(
+                period_ms=TICK_PERIOD_MS,
+                post_tick_handler=lambda _: heartbeat.publish(Empty()),
+            )
             rclpy.spin(tree.node)
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):  # type: ignore[attr-defined]
         pass

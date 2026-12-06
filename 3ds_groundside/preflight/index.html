@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>3DS Preflight</title>
+  <style>
+    :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+    body { margin: 2rem auto; max-width: 42rem; padding: 0 1rem; }
+    h1 { margin: 0 0 1rem; }
+    label { display: block; margin-bottom: .25rem; }
+    input, button { font: inherit; padding: .35rem .65rem; }
+    input { width: min(100%, 22rem); box-sizing: border-box; }
+    form div { display: flex; flex-wrap: wrap; gap: .5rem; }
+    section { border: 1px solid GrayText; border-radius: .5rem; margin-top: 1.5rem; padding: 1rem; }
+    #status { margin: 0; font-size: 1.25rem; }
+    [data-state="ready"] { color: light-dark(#126031, #8de3a8); }
+    [data-state="not_ready"] { color: light-dark(#a12724, #ffaaa2); }
+    details[hidden] { display: none; }
+    summary { cursor: pointer; }
+  </style>
+  <script src="preflight.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>3DS Preflight</h1>
+    <form id="connection">
+      <label for="endpoint">Drone rosbridge URL</label>
+      <div>
+        <input id="endpoint" type="url" value="ws://localhost:9090" required>
+        <button type="submit">Connect</button>
+      </div>
+    </form>
+    <section aria-label="Preflight checks">
+      <div role="status">
+        <h2 id="status" data-state="not_ready">NOT READY</h2>
+        <p id="message">Connecting to drone</p>
+      </div>
+      <details id="details" hidden>
+        <summary>Check details</summary>
+        <ul id="checks"></ul>
+      </details>
+    </section>
+  </main>
+</body>
+</html>
