@@ -83,6 +83,8 @@ class SpoofedObstacle:
                         (x0, y0, length, (x1 - x0) / length, (y1 - y0) / length)
                     )
         self._loop_length_m = sum(segment[2] for segment in self._segments)
+        if waypoints and self._loop_length_m == 0.0:
+            raise ValueError("waypoints are all the same point")
 
     def state_at(self, elapsed_s: float) -> ObstacleState:
         if self._segments:
@@ -105,16 +107,22 @@ class SpoofedObstacle:
 def _number(entry: dict, key: str, context: str) -> float:
     if key not in entry:
         raise ValueError(f"{context} is missing '{key}'")
-    try:
-        return float(entry[key])
-    except (TypeError, ValueError) as error:
-        raise ValueError(f"{context} '{key}' must be a number") from error
+    value = entry[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{context} '{key}' must be a number")
+    if not math.isfinite(value):
+        raise ValueError(f"{context} '{key}' must be finite")
+    return float(value)
 
 
 def _coordinate(entry: Any, context: str) -> Coordinate:
     if not isinstance(entry, dict):
         raise ValueError(f"{context} must be a mapping with 'lat' and 'lon'")
-    return Coordinate(_number(entry, "lat", context), _number(entry, "lon", context), 0.0)
+    lat = _number(entry, "lat", context)
+    lon = _number(entry, "lon", context)
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        raise ValueError(f"{context} latitude/longitude out of range")
+    return Coordinate(lat, lon, 0.0)
 
 
 def _parse_obstacle(entry: Any, index: int) -> SpoofedObstacle:
@@ -135,12 +143,12 @@ def _parse_obstacle(entry: Any, index: int) -> SpoofedObstacle:
         speed_mps = _number(entry, "speed_mps", context)
         if speed_mps <= 0.0:
             raise ValueError(f"{context} 'speed_mps' must be positive")
-        obstacle = SpoofedObstacle(
-            coordinates[0], radius_m, waypoints=coordinates, speed_mps=speed_mps
-        )
-        if obstacle._loop_length_m == 0.0:
-            raise ValueError(f"{context} waypoints are all the same point")
-        return obstacle
+        try:
+            return SpoofedObstacle(
+                coordinates[0], radius_m, waypoints=coordinates, speed_mps=speed_mps
+            )
+        except ValueError as error:
+            raise ValueError(f"{context} {error}") from error
 
     return SpoofedObstacle(
         _coordinate(entry, context),
