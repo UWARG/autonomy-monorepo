@@ -1,0 +1,122 @@
+[1mdiff --cc airside/docker/Dockerfile[m
+[1mindex ed65574d,5a368188..00000000[m
+[1m--- a/airside/docker/Dockerfile[m
+[1m+++ b/airside/docker/Dockerfile[m
+[36m@@@ -18,9 -20,8 +20,14 @@@[m [mRUN apt-get update && apt-get install -[m
+      python3-pip \[m
+      python3-pytest \[m
+      python3-rosdep \[m
+[32m++<<<<<<< HEAD[m
+[32m +    python3-shapely \[m
+[32m +    ros-humble-mavros=2.14.* \[m
+[32m +    ros-humble-mavros-extras=2.14.* \[m
+[32m++=======[m
+[32m+     ros-humble-mavros \[m
+[32m+     ros-humble-mavros-extras \[m
+[32m++>>>>>>> 14646d448f5e78543defe1533695320235ac514d[m
+      ros-humble-py-trees \[m
+      ros-humble-py-trees-ros \[m
+      ros-humble-py-trees-ros-interfaces \[m
+[1mdiff --cc ims/frontend/src/types.ts[m
+[1mindex 1a6386c2,f63183e9..00000000[m
+[1m--- a/ims/frontend/src/types.ts[m
+[1m+++ b/ims/frontend/src/types.ts[m
+[36m@@@ -37,34 -84,16 +84,35 @@@[m [mexport interface CameraMessage [m
+    latencyMs?: number; [m
+  }[m
+  [m
+[32m++<<<<<<< HEAD[m
+[32m +/**[m
+[32m + * payload for { "type": "position" } — the drone's global position.[m
+[32m + * Mirrors PositionPayload in utils/src/messages.py.[m
+[32m + */[m
+[32m +export interface PositionMessage {[m
+[32m +  /** degrees */[m
+[32m +  lat: number;[m
+[32m +  lon: number;[m
+[32m +  alt: number; // meter[m
+[32m +}[m
+[32m +[m
+[32m +/**[m
+[32m + * payload for { "type": "target" }[m
+[32m + * Mirrors TargetPayload in utils/src/messages.py.[m
+[32m + */[m
+[32m++=======[m
+[32m+ /** payload for { "type": "target" } */[m
+[32m++>>>>>>> 14646d448f5e78543defe1533695320235ac514d[m
+  export interface TargetMessage {[m
+    /** degrees */[m
+[31m -  lat: number; [m
+[32m +  lat: number;[m
+    lon: number;[m
+[31m -  label?: string; [m
+[32m +  label?: string;[m
+    tracking?: boolean;[m
+[32m +  cluster?: number;[m
+  }[m
+  [m
+[31m- /**[m
+[31m-  * payload for { "type": "status" } — mission/script state.[m
+[31m-  *[m
+[31m-  */[m
+[32m+ /** payload for { "type": "status" } */[m
+  export interface StatusMessage {[m
+    task: string;[m
+    state: string; // "RUNNING" | "PAUSED" | "IDLE" | "ABORTED"[m
+[1mdiff --git a/camera/src/arducam.py b/camera/src/arducam.py[m
+[1mindex af5650ba..7fe93e17 100644[m
+[1m--- a/camera/src/arducam.py[m
+[1m+++ b/camera/src/arducam.py[m
+[36m@@ -6,7 +6,13 @@[m [mimport cv2[m
+ import numpy as np[m
+ [m
+ from .abstract_camera import AbstractCamera[m
+[31m-from .constants import ARDU_DEVICE_INDEX, ARDUCAM_DEFAULT_HEIGHT, ARDUCAM_DEFAULT_WIDTH[m
+[32m+[m[32mfrom .constants import ([m
+[32m+[m[32m    ARDU_DEVICE_INDEX,[m
+[32m+[m[32m    ARDUCAM_AUTO_EXPOSURE,[m
+[32m+[m[32m    ARDUCAM_DEFAULT_HEIGHT,[m
+[32m+[m[32m    ARDUCAM_DEFAULT_WIDTH,[m
+[32m+[m[32m    ARDUCAM_WARMUP_FRAMES,[m
+[32m+[m[32m)[m
+ from .frame import CameraFrame[m
+ [m
+ logger = logging.getLogger(__name__)[m
+[36m@@ -27,8 +33,8 @@[m [mclass Arducam(AbstractCamera):[m
+         try:[m
+             self.cap = self._open_camera()[m
+ [m
+[31m-            # Check UVC is running by taking a few photos[m
+[31m-            self._drain_frames(5)[m
+[32m+[m[32m            # Discard frames while auto exposure converges[m
+[32m+[m[32m            self._drain_frames(ARDUCAM_WARMUP_FRAMES)[m
+             return True[m
+         except RuntimeError:[m
+             return False[m
+[36m@@ -47,7 +53,7 @@[m [mclass Arducam(AbstractCamera):[m
+             return None[m
+ [m
+         frame = self._normalize_geometry(frame)[m
+[31m-        return CameraFrame(rgb=frame)[m
+[32m+[m[32m        return CameraFrame(rgb=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))[m
+ [m
+     def _open_camera(self) -> cv2.VideoCapture:[m
+         for backend in (cv2.CAP_V4L2, cv2.CAP_ANY):[m
+[36m@@ -58,6 +64,7 @@[m [mclass Arducam(AbstractCamera):[m
+                 cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))[m
+                 cap.set(cv2.CAP_PROP_FPS, 60)[m
+                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)[m
+[32m+[m[32m                cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, ARDUCAM_AUTO_EXPOSURE)[m
+ [m
+                 backend_name = "unknown"[m
+                 try:[m
+[1mdiff --git a/camera/src/constants.py b/camera/src/constants.py[m
+[1mindex 0217a905..0fd5fc15 100644[m
+[1m--- a/camera/src/constants.py[m
+[1m+++ b/camera/src/constants.py[m
+[36m@@ -19,3 +19,5 @@[m [mSIM_DEFAULT_WIDTH = 640[m
+ SIM_DEFAULT_HEIGHT = 480[m
+ [m
+ ARDU_DEVICE_INDEX = 0[m
+[32m+[m[32mARDUCAM_AUTO_EXPOSURE = 3[m
+[32m+[m[32mARDUCAM_WARMUP_FRAMES = 60[m

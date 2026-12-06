@@ -40,7 +40,13 @@ const COLORS = {
   trafficClear: '#9BA5B7',
   tracker: '#34D17E',
   trackerPath: '#3B6FD4',
+  trackerWarn: '#F97316',
+  trackerLimit: '#EF4444',
 };
+
+/** Rings drawn around the tracker so the operator sees the drone closing in. */
+const TRACKER_WARN_RADIUS_M = 120;
+const TRACKER_LIMIT_RADIUS_M = 100;
 
 type LatLon = { lat: number; lon: number };
 const ll = (p: LatLon): [number, number] => [p.lat, p.lon];
@@ -339,12 +345,12 @@ const fmtVertical = (m: number) => `${m >= 0 ? '+' : '\u2212'}${Math.abs(Math.ro
 
 /**
  * Flight view passes `traffic`; Task 2 passes `tracker` instead, which draws the tracker's path,
- * shows the drone-to-tracker distance, and drops the traffic and FOLLOW controls.
+ * shows the drone-to-tracker distance and proximity rings, and drops the traffic controls.
  */
 export default function MapWidget({ traffic, tracker }: { traffic?: AeacTrafficState; tracker?: TrackerState }) {
   const { position, heading, relAlt, trail } = useOwnTrack();
   const { setpoint, setpointStale, target, targetStale, waypoints } = useNavigation();
-  const [follow, setFollow] = useState(!tracker);
+  const [follow, setFollow] = useState(true);
   const [fitKey, setFitKey] = useState(0);
   const [showTraffic, setShowTraffic] = useState(true);
 
@@ -548,6 +554,20 @@ export default function MapWidget({ traffic, tracker }: { traffic?: AeacTrafficS
                 </Marker>
               )}
 
+              {tracker?.latest &&
+                (
+                  [
+                    [TRACKER_WARN_RADIUS_M, COLORS.trackerWarn],
+                    [TRACKER_LIMIT_RADIUS_M, COLORS.trackerLimit],
+                  ] as const
+                ).map(([radius, color]) => (
+                  <Circle
+                    key={`tracker-ring-${radius}`}
+                    center={ll(tracker.latest!)}
+                    radius={radius}
+                    pathOptions={{ color, weight: 2, fillOpacity: 0.06, opacity: tracker.stale ? 0.4 : 0.9 }}
+                  />
+                ))}
               {tracker && tracker.fixes.length > 1 && (
                 <Polyline positions={tracker.fixes.map(ll)} pathOptions={{ color: COLORS.trackerPath, weight: 2.5 }} />
               )}
@@ -588,15 +608,13 @@ export default function MapWidget({ traffic, tracker }: { traffic?: AeacTrafficS
               <MapButton onClick={() => setFitKey((k) => k + 1)} title="Fit course, drone and setpoint">
                 FIT
               </MapButton>
-              {!tracker && (
-                <MapButton
-                  active={follow}
-                  onClick={() => setFollow((f) => !f)}
-                  title="Keep the drone centred (dragging the map turns this off)"
-                >
-                  FOLLOW
-                </MapButton>
-              )}
+              <MapButton
+                active={follow}
+                onClick={() => setFollow((f) => !f)}
+                title="Keep the drone centred (dragging the map turns this off)"
+              >
+                FOLLOW
+              </MapButton>
             </div>
 
             {tracker && (

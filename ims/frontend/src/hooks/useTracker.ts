@@ -4,7 +4,7 @@ import mqtt from 'mqtt';
 // Tracker fixes straight from the MQTT broker (works even if the drone link is down),
 // kept per session in browser storage and optionally auto-saved as CSV.
 
-const MQTT_URL = 'ws://broker.emqx.io:8083/mqtt';
+const MQTT_URL: string = import.meta.env.VITE_MQTT_URL || 'ws://broker.emqx.io:8083/mqtt';
 const MQTT_TOPIC = 'warg/efs-lte-tracker/+/location';
 const STORAGE_PREFIX = 'tracker-fixes:';
 const STALE_MS = 5000; // no fix for 5 s = stale
