@@ -7,6 +7,7 @@ from obstacle_avoidance import ObstacleAvoider, TrafficAircraft
 from obstacle_avoidance.avoidance import AvoidanceConfig, _PatrolCrossingSearch
 from obstacle_avoidance.models import AvoidanceRequest, PlanStatus, Point2D
 from obstacle_avoidance.patrol import BackAndForthPrediction
+from shapely.geometry import Point, Polygon
 
 from utils.src.coordinates import enu_to_coordinate
 from utils.src.types import Coordinate
@@ -79,6 +80,8 @@ def _fly(
     until_s: float,
     rate_hz: float = 5.0,
     lookahead_m: float | None = None,
+    parked: tuple[float, float] | None = None,
+    parked_closest: list[float] | None = None,
 ):
     """Fly a 2 m/s drone from y = -40 toward y = 60 across the patrol line."""
 
@@ -99,6 +102,18 @@ def _fly(
             snapshot_s = time_s
         east_m, _ = _aircraft_east_m(time_s)
         closest_m = min(closest_m, math.hypot(east_m - drone_x, drone_y))
+        traffic = (snapshot,)
+        if parked is not None:
+            spot = enu_to_coordinate(HERE, parked[0], parked[1], HERE.alt)
+            traffic += (
+                TrafficAircraft(
+                    2, spot.lat, spot.lon, 10.0, 0.0, 0.0, KEEP_AWAY_M, 5.0
+                ),
+            )
+            if parked_closest is not None:
+                parked_closest.append(
+                    math.hypot(parked[0] - drone_x, parked[1] - drone_y)
+                )
         position = enu_to_coordinate(HERE, drone_x, drone_y, HERE.alt)
         plan = avoider.plan(
             AvoidanceRequest(
@@ -112,7 +127,7 @@ def _fly(
                         HERE, 0.0, min(60.0, drone_y + lookahead_m), HERE.alt
                     )
                 ),
-                traffic=(snapshot,),
+                traffic=traffic,
                 traffic_age_s=time_s - snapshot_s,
                 traffic_sample_time_s=snapshot_s,
                 waypoint=None if lookahead_m is None else goal,
@@ -185,3 +200,64 @@ def test_crossing_is_planned_against_the_waypoint_not_the_lookahead_goal() -> No
     assert final_y >= 30.0
     assert "CROSSING_PATROL" in reasons
     assert closest_m >= KEEP_AWAY_M
+
+
+def test_approach_to_the_crossing_avoids_other_traffic_on_the_way() -> None:
+    """The staging point is the planner's goal, so a parked aircraft is avoided."""
+
+    avoider = ObstacleAvoider(AvoidanceConfig(horizontal_speed_mps=DRONE_MPS))
+    parked_distances: list[float] = []
+
+    # Parked on the straight line from the drone's holding spot to its
+    # staging point near the west end of the patrol line.
+    final_y, reasons, closest_m = _fly(
+        avoider,
+        until_s=150.0,
+        parked=(-15.0, -18.0),
+        parked_closest=parked_distances,
+    )
+
+    assert final_y >= 30.0
+    assert "CROSSING_PATROL" in reasons
+    assert closest_m >= KEEP_AWAY_M
+    assert min(parked_distances) >= KEEP_AWAY_M + 1.0
+
+
+def test_crossing_points_are_only_chosen_inside_the_flight_boundary() -> None:
+    """Staging points 8 m south of the line west of x = -20 are just outside."""
+
+    corners = [(-20, -60), (60, -60), (60, 60), (-60, 60), (-60, -7.5), (-20, -7.5)]
+    field = Polygon(corners)
+    avoider = ObstacleAvoider(
+        AvoidanceConfig(
+            horizontal_speed_mps=DRONE_MPS,
+            flight_boundary=tuple(
+                enu_to_coordinate(HERE, x, y, 0.0) for x, y in corners
+            ),
+        )
+    )
+    stagings: list[Point] = []
+    plan = avoider.plan
+
+    def recording_plan(request: AvoidanceRequest):
+        result = plan(request)
+        if avoider._crossing is not None:
+            stagings.append(
+                Point(
+                    *east_north_coordinate_offset_m(
+                        HERE.lat,
+                        HERE.lon,
+                        avoider._crossing.staging.lat,
+                        avoider._crossing.staging.lon,
+                    )
+                )
+            )
+        return result
+
+    avoider.plan = recording_plan
+    final_y, _, closest_m = _fly(avoider, until_s=200.0)
+
+    assert final_y >= 30.0
+    assert closest_m >= KEEP_AWAY_M
+    assert stagings
+    assert all(field.covers(point) for point in stagings)

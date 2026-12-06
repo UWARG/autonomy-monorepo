@@ -23,8 +23,8 @@ from .models import (
     Point2D,
     TrafficAircraft,
 )
-from .planner import BendyRuler2D, PlannerConfig
 from .patrol import BackAndForthHistory, BackAndForthPrediction
+from .planner import BendyRuler2D, PlannerConfig
 from .traffic import live_traffic_buffer_m, traffic_to_obstacles
 
 
@@ -1145,8 +1145,16 @@ class ObstacleAvoider:
             # crossing straight ahead is open, that is the cheapest option.
             track = blockers[0]
             for option in search(track).options():
-                if flight_boundary_is_safe is None or flight_boundary_is_safe(
-                    option.staging, option.exit
+                # The staging point, exit point and the crossing between them
+                # must all be inside the boundary: the drone waits at the
+                # staging point and dashes straight across from it.
+                if flight_boundary is None or flight_boundary.covers(
+                    LineString(
+                        (
+                            (option.staging.x, option.staging.y),
+                            (option.exit.x, option.exit.y),
+                        )
+                    )
                 ):
                     self._crossing = _PatrolCrossing(
                         aircraft_index=track.aircraft_index,
