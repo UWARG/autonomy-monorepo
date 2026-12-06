@@ -26,3 +26,14 @@ def test_scan_request_frozen():
     )
     with pytest.raises(FrozenInstanceError):
         request.forward_overlap = 0.5
+
+
+def test_blur_and_airframe_speed_defaults():
+    request = ScanRequest(
+        boundary=[],
+        camera=CameraSpec(1280, 720, 1.0, 1.0),
+        target_gsd_m=0.02,
+    )
+    assert request.camera.exposure_time_s is None
+    assert request.camera.allowed_blur_px == 0.5
+    assert request.max_airframe_speed_m_s == 10.0
