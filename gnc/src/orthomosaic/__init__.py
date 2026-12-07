@@ -19,6 +19,7 @@ from .decompose import (
     validate_polygon,
 )
 from .footprint import (
+    blur_limited_speed,
     derive_altitude,
     ground_footprint,
     ground_sample_distance,
@@ -47,6 +48,7 @@ __all__ = [
     "SweepResult",
     "VERTICAL",
     "anchor_for_boundary",
+    "blur_limited_speed",
     "boundary_to_enu",
     "coordinate_to_enu",
     "coverage_cost",
