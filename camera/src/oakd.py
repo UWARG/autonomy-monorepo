@@ -26,6 +26,7 @@ class OakD(AbstractCamera):
         self._pipeline = None
         self._rgb_queue = None
         self._depth_queue = None
+        self._imu_queue = None
 
     def initialize_camera(self) -> bool:
         dai = self._dai
