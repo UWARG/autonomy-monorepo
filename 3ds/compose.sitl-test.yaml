@@ -84,5 +84,6 @@ services:
       - src/engine/test/test_preflight.py
       - src/engine/test/test_preflight_node.py
       - src/camera/test/test_photo_log.py
+      - src/navigation/test/test_path_stepper.py
       - src/obstacle_spoofer/test/test_scenario.py
     restart: "no"
