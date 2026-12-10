@@ -82,6 +82,5 @@ services:
       - --ignore=src/engine/test/sitl_mission_test.py
       - src/engine/test/test_setpoints.py
       - src/camera/test/test_photo_log.py
-      - src/engine/test/test_setpoints.py
       - src/navigation/test/test_path_stepper.py
     restart: "no"
