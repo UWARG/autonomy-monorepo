@@ -14,12 +14,14 @@ from cubic_spline_guidance import GuidanceLimits, Viewpoint, build_reference
 from utils.src.coordinates import coordinate_to_enu, enu_to_coordinate
 from utils.src.types import Coordinate
 
+
 def _distance_3d(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
     return math.sqrt((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2 + (b[2] - a[2]) ** 2)
 
+
 class PathStepper:
-    """Tracks GPS waypoints with a moving 
-    lookahead point clamped to the final target."""
+    """Track GPS waypoints with a moving lookahead clamped to the final target."""
+
     def __init__(self, waypoints: list[Coordinate]) -> None:
         self._anchor = waypoints[0]
         self._final_target = waypoints[-1]

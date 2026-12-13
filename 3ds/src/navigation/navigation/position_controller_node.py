@@ -10,18 +10,19 @@ avoidance) without touching the behaviors.
 from __future__ import annotations
 
 import math
+from time import monotonic
 
 import rclpy
-import rclpy.node 
+import rclpy.node
 from rclpy.qos import qos_profile_sensor_data
 from airside_interfaces.msg import Coordinate
 from mavros_msgs.msg import GlobalPositionTarget, State
-from sensor_msgs.msg import NavSatFix
+from sensor_msgs.msg import NavSatFix, NavSatStatus
 from std_msgs.msg import Float64
 
 from navigation.path_stepper import PathStepper
+from utils.src.coordinates import coordinate_to_enu
 from utils.src.types import Coordinate as UtilsCoordinate
-
 
 
 class PositionController(rclpy.node.Node):
@@ -42,6 +43,8 @@ class PositionController(rclpy.node.Node):
     GUIDED_MODE = "GUIDED"
     DEFAULT_LOOKAHEAD_DISTANCE_M = 5.0
     DEFAULT_STEP_RATE_HZ = 10.0
+    # Allow several heartbeat intervals before discarding cached telemetry.
+    TELEMETRY_TIMEOUT_S = 3.0
 
     # Position-only setpoint: ignores velocity, acceleration and yaw fields
     TYPE_MASK = (
@@ -72,6 +75,7 @@ class PositionController(rclpy.node.Node):
         if self._step_rate_hz <= 0.0:
             raise ValueError("step_rate_hz must be positive")
 
+        self._fix_time = self._alt_time = self._state_time = -math.inf
         self._latest_fix: NavSatFix | None = None
         self._latest_rel_alt_m: float | None = None
         self._latest_state: State | None = None
@@ -120,15 +124,22 @@ class PositionController(rclpy.node.Node):
 
     def _fix_callback(self, msg: NavSatFix) -> None:
         self._latest_fix = msg
+        self._fix_time = monotonic()
 
     def _rel_alt_callback(self, msg: Float64) -> None:
         self._latest_rel_alt_m = msg.data
+        self._alt_time = monotonic()
 
     def _state_callback(self, msg: State) -> None:
         self._latest_state = msg
+        self._state_time = monotonic()
 
     def _current_position(self) -> UtilsCoordinate | None:
         if self._latest_fix is None or self._latest_rel_alt_m is None:
+            return None
+        if self._latest_fix.status.status < NavSatStatus.STATUS_FIX:
+            return None
+        if monotonic() - min(self._fix_time, self._alt_time) >= self.TELEMETRY_TIMEOUT_S:
             return None
         lat = self._latest_fix.latitude
         lon = self._latest_fix.longitude
@@ -136,10 +147,11 @@ class PositionController(rclpy.node.Node):
         if not (math.isfinite(lat) and math.isfinite(lon) and math.isfinite(alt)):
             return None
         return UtilsCoordinate(lat=lat, lon=lon, alt=alt)
-    
+
     def _is_guided(self) -> bool:
         return (
             self._latest_state is not None
+            and monotonic() - self._state_time < self.TELEMETRY_TIMEOUT_S
             and self._latest_state.mode == self.GUIDED_MODE
         )
 
@@ -160,12 +172,13 @@ class PositionController(rclpy.node.Node):
     def _build_stepper(
         self, start: UtilsCoordinate, target: UtilsCoordinate
     ) -> PathStepper | None:
-        try:
-            return PathStepper([start, target])
-        except ValueError:
-            # Start and target are effectively the same spot (< 1e-6 m apart)
+        # GNC requires distinct viewpoints at least one micrometre apart.
+        east, north = coordinate_to_enu(start, target)
+        if math.hypot(east, north, target.alt - start.alt) < 1e-6:
             return None
-        
+        # The engine publishes one destination per leg, without future waypoints.
+        return PathStepper([start, target])
+
     def _target_callback(self, target: Coordinate) -> None:
         target_coord = UtilsCoordinate(lat=target.lat, lon=target.lon, alt=target.alt)
         if self._lookahead_m <= 0.0:
@@ -175,9 +188,7 @@ class PositionController(rclpy.node.Node):
             return
         self._active_target = target_coord
         self._stepper = None
-        current_pos = self._current_position()
-        if current_pos is not None:
-            self._stepper = self._build_stepper(current_pos, target_coord)
+        # Anchor on the first valid GUIDED tick, even if the target arrived while paused.
 
     def _step_timer_callback(self) -> None:
         if self._lookahead_m <= 0.0 or self._active_target is None:
@@ -194,7 +205,7 @@ class PositionController(rclpy.node.Node):
             if self._stepper is None:
                 self._publish_setpoint(self._active_target)
                 return
-        
+
         next_setpoint = self._stepper.step(current_pos, self._lookahead_m)
         self._publish_setpoint(next_setpoint)
 
