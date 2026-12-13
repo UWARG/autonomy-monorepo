@@ -46,7 +46,8 @@ FROM dev AS prod
 
 COPY camera/ /monorepo/camera/
 COPY utils/ /monorepo/utils/
-RUN pip install /monorepo/camera /monorepo/utils
+COPY gnc/ /monorepo/gnc/
+RUN pip install /monorepo/camera /monorepo/utils /monorepo/gnc
 
 COPY 3ds/src/ src/
 
