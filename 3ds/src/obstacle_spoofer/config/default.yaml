@@ -1,0 +1,23 @@
+# Default SITL obstacle scenario around the default SITL home
+# (-35.363261, 149.165230). Format: obstacle_spoofer/scenario.py.
+obstacles:
+  # Static obstacle 40 m north of home.
+  - lat: -35.362901
+    lon: 149.165230
+    radius_m: 10.0
+
+  # Traffic crossing west to east 60 m north of home at 3 m/s, starting 150 m west.
+  - lat: -35.362721
+    lon: 149.163577
+    radius_m: 15.0
+    east_mps: 3.0
+    north_mps: 0.0
+
+  # Traffic looping an 80 m square 100-180 m east of home at 5 m/s.
+  - radius_m: 15.0
+    speed_mps: 5.0
+    waypoints:
+      - {lat: -35.363621, lon: 149.166332}
+      - {lat: -35.362901, lon: 149.166332}
+      - {lat: -35.362901, lon: 149.167214}
+      - {lat: -35.363621, lon: 149.167214}

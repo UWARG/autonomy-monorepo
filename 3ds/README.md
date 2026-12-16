@@ -23,7 +23,8 @@ where it took off when told to.
 │   ├── airside_interfaces/   # Custom ROS 2 messages and services
 │   ├── camera/               # camera: image stream + photo capture service
 │   ├── engine/               # manager (behavior-tree mission), heartbeat
-│   └── navigation/           # position_controller
+│   ├── navigation/           # position_controller
+│   └── obstacle_spoofer/     # obstacle_spoofer (SITL only)
 └── warg.toml
 ```
 
@@ -86,6 +87,24 @@ ros2 topic pub --once /mission/go_home std_msgs/msg/Empty
 
 Both topics are also reachable over rosbridge on port 9090.
 
+### Setpoint tester
+
+For flight tests, `tests/integration/setpoint_tester.py` sends these commands
+from a laptop over rosbridge (no ROS install needed). From the repo root:
+
+```bash
+uv run 3ds/tests/integration/setpoint_tester.py --host <drone-ip>
+> goto 43.4339 -80.5776 10    # fly to the point and photograph it (alt: m above launch)
+> home                        # return to launch and land (ends the mission)
+```
+
+`sent ...` means the command was published; rosbridge does not confirm
+delivery. The engine's status text (e.g. `ENG: go-home received`,
+`ENG: setpoint rejected`) is printed as `[drone] ...` lines, and the tester
+warns if nothing subscribes to the topic (engine not running). Setpoints the
+engine would reject (lat/lon out of range, altitude below
+`SETPOINT_MIN_ALTITUDE_M`) are refused before sending.
+
 ### Position controller
 
 Behaviors never command MAVROS setpoints directly. They publish where they
@@ -97,6 +116,19 @@ avoidance.
 |---|---|---|---|
 | `/position_controller/target` | `airside_interfaces/Coordinate` | subscribe | Target `lat`, `lon` and relative `alt` (m) |
 | `/mavros/setpoint_raw/global` | `mavros_msgs/GlobalPositionTarget` | publish | Position-only GUIDED setpoint, relative-altitude frame |
+
+### Obstacle spoofer
+
+Until real perception exists, the `obstacle_spoofer` node (`obstacle_spoofer`
+package) publishes fake obstacles so obstacle avoidance can be tested in SITL.
+Only `compose.sitl.yaml` starts it. Obstacles come from a scenario file and
+are static, constant-velocity or waypoint-loop; see
+`src/obstacle_spoofer/config/default.yaml` for an example around the default
+SITL home.
+
+| Topic | Type | Direction | Purpose |
+|---|---|---|---|
+| `/obstacles` | `airside_interfaces/ObstacleArray` | publish | Each obstacle's `lat`, `lon`, `radius_m` (m) and `east_mps`/`north_mps` (m/s), at `OBSTACLE_RATE_HZ` |
 
 ### Photos
 
@@ -188,6 +220,8 @@ RUN pip install /monorepo/camera
 | `ROS_DOMAIN_ID` | `0` | ROS 2 domain ID for DDS discovery isolation |
 | `PHOTO_DATA_DIR` | `/ros_ws/data/photos` | Directory where the camera node saves captured photos |
 | `FCU_URL` | `serial:///dev/serial0:115200` | MAVROS connection to the ArduPilot FCU. See `compose.sitl.yaml` (external SITL) and `compose.sitl-test.yaml` (automated SITL test). |
+| `OBSTACLE_SCENARIO` | `/ros_ws/src/obstacle_spoofer/config/default.yaml` | Obstacle spoofer scenario file (`compose.sitl.yaml` only) |
+| `OBSTACLE_RATE_HZ` | `1.0` | Obstacle spoofer publish rate (`compose.sitl.yaml` only) |
 
 ### Networking
 
