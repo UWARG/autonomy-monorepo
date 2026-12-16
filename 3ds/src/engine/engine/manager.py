@@ -4,6 +4,7 @@ Entry-point for the 3DS behavior-tree engine.
 
 from __future__ import annotations
 
+import json
 import sys
 
 import py_trees
@@ -16,7 +17,8 @@ from engine.behaviors.navigation.takeoff import Takeoff
 from engine.constants import TICK_PERIOD_MS, UNICODE_TREE_DEBUG
 from engine.subtrees.land import create_land_subtree
 from engine.subtrees.setpoints import create_setpoints_subtree
-from std_msgs.msg import Empty
+from engine.telemetry import snapshot
+from std_msgs.msg import Empty, String
 
 
 def create_root() -> py_trees.behaviour.Behaviour:
@@ -69,6 +71,19 @@ def create_root() -> py_trees.behaviour.Behaviour:
     )
 
 
+def start_dashboard_timer(node, root) -> None:
+    publisher = node.create_publisher(String, "/dashboard/tree", 1)
+
+    def publish_snapshot() -> None:
+        try:
+            payload = snapshot(root, node.get_clock().now().nanoseconds / 1e9)
+            publisher.publish(String(data=json.dumps(payload, allow_nan=False)))
+        except Exception as error:  # Monitoring must not interrupt the mission.
+            node.get_logger().warning(f"Tree telemetry unavailable: {error}")
+
+    node.create_timer(1.0, publish_snapshot)
+
+
 def main(args: list[str] | None = None) -> None:
     rclpy.init(args=args)
 
@@ -94,6 +109,7 @@ def main(args: list[str] | None = None) -> None:
 
     try:
         if tree.node is not None:
+            start_dashboard_timer(tree.node, root)
             heartbeat = tree.node.create_publisher(Empty, "/engine/heartbeat", 10)
             # A stalled tree must stop sending heartbeats even if its node is still alive.
             tree.tick_tock(
