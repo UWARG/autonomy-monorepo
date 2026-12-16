@@ -24,6 +24,7 @@ export interface Temperatures {
   gpu: Reading[];
 }
 export interface Reading {
+  id: string;
   sensor: string;
   celsius: number;
 }
@@ -102,20 +103,25 @@ export function parseTree(value: unknown): TreeSnapshot {
 export function parseTemperatures(value: unknown): Temperatures {
   const v = jsonMessage(value);
   if (v.version !== 1) throw Error("Unsupported temperature schema");
-  const readings = (items: unknown): Reading[] =>
-    array(items).map((item) => {
+  const ids = new Set<string>();
+  const readings = (items: unknown, kind: string): Reading[] =>
+    array(items).map((item, index) => {
       const r = object(item);
       const celsius = number(r.celsius);
       if (celsius < -50 || celsius > 200) throw Error("Invalid temperature");
-      return { sensor: text(r.sensor), celsius };
+      const id = r.id === undefined ? `legacy:${kind}:${index}` : text(r.id);
+      if (!id.trim() || ids.has(id))
+        throw Error("Invalid or duplicate sensor ID");
+      ids.add(id);
+      return { id, sensor: text(r.sensor), celsius };
     });
   return {
     version: 1,
     host: text(v.host),
     source: text(v.source),
     stamp: number(v.stamp),
-    cpu: readings(v.cpu),
-    gpu: readings(v.gpu),
+    cpu: readings(v.cpu, "cpu"),
+    gpu: readings(v.gpu, "gpu"),
   };
 }
 export function parseState(value: unknown): MavrosState {

@@ -2,14 +2,20 @@ import ROSLIB from "roslib";
 import { RosbridgeDecoder } from "./rosbridge";
 import { object, array, text, type TopicInfo } from "./models";
 export type Connection = "connecting" | "connected" | "disconnected";
+export type Listener = (
+  value: unknown,
+  received?: number,
+  replay?: boolean,
+) => void;
 export interface Transport {
   start: (update: (state: Connection, error?: string) => void) => () => void;
   discover: () => Promise<TopicInfo[]>;
   subscribe: (
     name: string,
     type: string,
-    callback: (value: unknown) => void,
+    callback: Listener,
     throttle?: number,
+    onError?: (message: string) => void,
   ) => () => void;
 }
 export const backoff = (attempt: number) =>
@@ -19,6 +25,7 @@ export class LiveTransport implements Transport {
   private decoder = new RosbridgeDecoder((error) => {
     this.ros.emit("dashboard_protocol_error", error);
   });
+  private onProtocolRecovery?: () => void;
   private sequence = 0;
   private pending = new Set<() => void>();
   private subscriptions = new Map<
@@ -26,14 +33,23 @@ export class LiveTransport implements Transport {
     {
       type: string;
       id: string;
-      listeners: Set<(value: unknown) => void>;
+      listeners: Set<Listener>;
+      latest?: { value: unknown; received: number };
       receive: (value: unknown) => void;
     }
   >();
   constructor(private url: string) {
     const decoder = (raw: unknown, dispatch: (message: unknown) => void) => {
       const message = this.decoder.decode(raw);
-      if (message) dispatch(message);
+      if (!message) return;
+      if (
+        message.op === "publish" ||
+        (message.op === "service_response" &&
+          typeof message.result === "boolean")
+      ) {
+        this.onProtocolRecovery?.();
+      }
+      dispatch(message);
     };
     // roslib 1.4.1 supports transportOptions.decoder in SocketAdapter, but its
     // DefinitelyTyped declaration only lists the optional RTC fields.
@@ -45,11 +61,12 @@ export class LiveTransport implements Transport {
   start(update: (state: Connection, error?: string) => void) {
     let stopped = false,
       attempt = 0;
+    let connectionError: string | undefined;
     let retry: ReturnType<typeof setTimeout> | undefined;
     const expiry = setInterval(() => this.decoder.expire(), 1000);
     const connect = () => {
       if (stopped) return;
-      update("connecting");
+      update("connecting", connectionError);
       try {
         this.ros.connect(this.url);
       } catch (error) {
@@ -60,7 +77,9 @@ export class LiveTransport implements Transport {
       this.decoder.reset();
       for (const cancel of this.pending) cancel();
       if (stopped) return;
-      update("disconnected", error);
+      this.onProtocolRecovery = undefined;
+      connectionError = error ?? connectionError;
+      update("disconnected", connectionError);
       if (!retry)
         retry = setTimeout(() => {
           retry = undefined;
@@ -71,17 +90,23 @@ export class LiveTransport implements Transport {
     const connected = () => {
       this.decoder.reset();
       attempt = 0;
+      connectionError = undefined;
+      this.onProtocolRecovery = undefined;
       clearTimeout(retry);
       retry = undefined;
       update("connected");
     };
     const error = () =>
       closed("WebSocket error; check URL, network and rosbridge.");
-    const protocolError = (message: string) =>
-      update(
-        this.ros.isConnected ? "connected" : "disconnected",
-        `ROSbridge receive error: ${message}`,
-      );
+    const protocolError = (message: string) => {
+      if (connectionError || retry || !this.ros.isConnected) return;
+      this.onProtocolRecovery = recovered;
+      update("connected", `ROSbridge receive error: ${message}`);
+    };
+    const recovered = () => {
+      this.onProtocolRecovery = undefined;
+      update("connected");
+    };
     this.ros.on("dashboard_protocol_error", protocolError);
     this.ros.on("connection", connected);
     this.ros.on("close", handleClose);
@@ -93,6 +118,7 @@ export class LiveTransport implements Transport {
       clearInterval(expiry);
       this.decoder.reset();
       this.ros.off("dashboard_protocol_error", protocolError);
+      this.onProtocolRecovery = undefined;
       this.ros.off("connection", connected);
       this.ros.off("close", handleClose);
       this.ros.off("error", error);
@@ -155,8 +181,9 @@ export class LiveTransport implements Transport {
   subscribe(
     name: string,
     type: string,
-    callback: (value: unknown) => void,
+    callback: Listener,
     throttle = 500,
+    onError?: (message: string) => void,
   ) {
     if (!this.ros.isConnected) return () => {};
     // Use roslib's message demultiplexer, with explicit lifecycle ownership.
@@ -164,9 +191,12 @@ export class LiveTransport implements Transport {
     let subscription = this.subscriptions.get(name);
     if (!subscription) {
       const id = `dashboard:subscribe:${++this.sequence}`;
-      const listeners = new Set<(value: unknown) => void>();
+      const listeners = new Set<Listener>();
       const receive = (value: unknown) => {
-        for (const listener of listeners) listener(value);
+        const received = Date.now();
+        if (!subscription) return;
+        subscription.latest = { value, received };
+        for (const listener of listeners) listener(value, received);
       };
       subscription = { type, id, listeners, receive };
       this.subscriptions.set(name, subscription);
@@ -181,9 +211,15 @@ export class LiveTransport implements Transport {
         compression: "none",
       });
     }
-    if (subscription.type !== type)
-      throw Error("Conflicting topic message types");
+    if (subscription.type !== type) {
+      onError?.(
+        `Conflicting types for ${name}: already subscribed as ${subscription.type}, requested ${type}`,
+      );
+      return () => {};
+    }
     subscription.listeners.add(callback);
+    const latest = subscription.latest;
+    if (latest) callback(latest.value, latest.received, true);
     return () => {
       subscription.listeners.delete(callback);
       if (subscription.listeners.size) return;

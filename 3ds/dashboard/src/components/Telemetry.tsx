@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { EmptyState, StatusLine, OverviewMetric } from "./Presentation";
-import { useSubscription, sampleStatus } from "../hooks";
+import { isCurrent, useSubscription, sampleStatus } from "../hooks";
 import {
   parseTree,
   parseState,
@@ -67,21 +67,16 @@ function useMonitor<T>(
     type,
     parse,
   );
-  const valid =
-    props.state === "connected" &&
-    !missing &&
-    !sample.error &&
-    !!sample.received &&
-    props.now - sample.received <= 5000;
+  const valid = !missing && isCurrent(sample, props.now, props.state);
+  const historical = sample.historical && !sample.error;
   return {
     value: sample.value,
+    reading: valid || historical ? sample.value : undefined,
     valid,
-    status: sampleStatus(
-      sample,
-      props.now,
-      props.state === "connected",
-      missing,
-    ),
+    status:
+      historical && props.state !== "connected"
+        ? "Disconnected · Last report"
+        : sampleStatus(sample, props.now, props.state === "connected", missing),
   };
 }
 export function TreePanel(props: MonitorProps) {
@@ -180,6 +175,7 @@ export function MavrosPanel(props: MonitorProps) {
     parseState,
   );
   const v = data.valid ? data.value : undefined;
+  const { reading } = data;
   return (
     <Panel title="Flight controller · MAVROS" id="mavros">
       <OverviewMetric
@@ -203,23 +199,37 @@ export function MavrosPanel(props: MonitorProps) {
         <dl className="readings flight-state">
           <ReactRow
             label="FCU link"
-            value={v ? (v.connected ? "Connected" : "Disconnected") : "Unknown"}
+            value={
+              reading
+                ? reading.connected
+                  ? "Connected"
+                  : "Disconnected"
+                : "Unknown"
+            }
           />
           <ReactRow
             label="Arming"
-            value={v?.connected ? (v.armed ? "Armed" : "Disarmed") : "Unknown"}
+            value={
+              reading?.connected
+                ? reading.armed
+                  ? "Armed"
+                  : "Disarmed"
+                : "Unknown"
+            }
           />
           <ReactRow
             label="Flight mode"
-            value={v?.connected ? v.mode : "Unknown"}
+            value={reading?.connected ? reading.mode : "Unknown"}
           />
           <ReactRow
             label="Guided flag"
-            value={v?.connected ? String(v.guided) : "Unknown"}
+            value={reading?.connected ? String(reading.guided) : "Unknown"}
           />
           <ReactRow
             label="MAV system status"
-            value={v?.connected ? String(v.system_status) : "Unknown"}
+            value={
+              reading?.connected ? String(reading.system_status) : "Unknown"
+            }
           />
         </dl>
       </div>
@@ -265,19 +275,21 @@ function FlightTelemetry(props: MonitorProps) {
         <dl className="readings navigation-readings">
           <ReactRow
             label="Latitude"
-            value={gps.valid ? `${gps.value!.latitude.toFixed(7)}°` : "Unknown"}
+            value={
+              gps.reading ? `${gps.reading.latitude.toFixed(7)}°` : "Unknown"
+            }
           />
           <ReactRow
             label="Longitude"
             value={
-              gps.valid ? `${gps.value!.longitude.toFixed(7)}°` : "Unknown"
+              gps.reading ? `${gps.reading.longitude.toFixed(7)}°` : "Unknown"
             }
           />
           <ReactRow
             label="Altitude · WGS84 ellipsoid"
             value={
-              gps.valid && gps.value?.altitude !== undefined
-                ? `${gps.value.altitude.toFixed(2)} m`
+              gps.reading?.altitude !== undefined
+                ? `${gps.reading.altitude.toFixed(2)} m`
                 : "Unknown"
             }
           />
@@ -293,14 +305,18 @@ function FlightTelemetry(props: MonitorProps) {
             <ReactRow
               key={axis}
               label={axis}
-              value={imu.valid ? `${imu.value![axis].toFixed(1)}°` : "Unknown"}
+              value={
+                imu.reading ? `${imu.reading[axis].toFixed(1)}°` : "Unknown"
+              }
             />
           ))}
         </dl>
       </div>
       <div className="instrument-group">
         <div className="instrument-heading">
-          <h3>Local position{pose.valid ? ` · ${pose.value!.frame}` : ""}</h3>
+          <h3>
+            Local position{pose.reading ? ` · ${pose.reading.frame}` : ""}
+          </h3>
           <StatusLine status={pose.status} />
         </div>
         <dl className="readings three-readings">
@@ -309,7 +325,7 @@ function FlightTelemetry(props: MonitorProps) {
               key={axis}
               label={axis.toUpperCase()}
               value={
-                pose.valid ? `${pose.value![axis].toFixed(2)} m` : "Unknown"
+                pose.reading ? `${pose.reading[axis].toFixed(2)} m` : "Unknown"
               }
             />
           ))}
@@ -411,10 +427,16 @@ export function TemperaturePanel(props: MonitorProps) {
         {(["cpu", "gpu"] as const).map((kind) => (
           <div className="temperature-instrument" key={kind}>
             <h3>{kind.toUpperCase()}</h3>
-            {data.valid && data.value?.[kind].length ? (
-              data.value[kind].map((r) => (
-                <div className="sensor-reading" key={r.sensor}>
-                  <strong>{r.celsius.toFixed(1)} °C</strong>
+            {data.reading?.[kind].length ? (
+              data.reading[kind].map((r) => (
+                <div className="sensor-reading" key={r.id} title={r.id}>
+                  {data.valid ? (
+                    <strong>{r.celsius.toFixed(1)} °C</strong>
+                  ) : (
+                    <span className="meta">
+                      Last report · {r.celsius.toFixed(1)} °C
+                    </span>
+                  )}
                   <span className="meta">{r.sensor}</span>
                 </div>
               ))

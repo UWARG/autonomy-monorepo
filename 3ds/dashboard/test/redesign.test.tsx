@@ -179,6 +179,12 @@ describe("topic browser presentation without ROS side effects", () => {
     expect(screen.getByText(/Copy unavailable/)).toBeTruthy();
     view.rerender(<TopicsPanel {...props} state="disconnected" />);
     expect(screen.getByText("Disconnected")).toBeTruthy();
+    expect(screen.getByLabelText("Latest topic message").textContent).toContain(
+      '"sec": 1',
+    );
+    view.rerender(<TopicsPanel {...props} now={18000} />);
+    expect(screen.getByText(/STALE/)).toBeTruthy();
+    act(() => callbacks.get("/clock")!({ clock: { sec: 2, nanosec: 0 } }));
     expect(
       screen.getByLabelText("Latest topic message").textContent,
     ).not.toContain('"sec": 1');

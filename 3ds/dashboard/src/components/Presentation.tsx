@@ -31,9 +31,9 @@ export function StatusLine({
 }) {
   const kind = status.includes("Invalid")
     ? "error"
-    : status.includes("STALE")
+    : status.includes("STALE") || status.includes("Historical")
       ? "stale"
-      : status === "Disconnected"
+      : status.startsWith("Disconnected")
         ? "disconnected"
         : status.includes("unavailable") || status.includes("Waiting")
           ? "waiting"

@@ -49,6 +49,68 @@ describe("connection lifecycle", () => {
   afterEach(() => {
     vi.useRealTimers();
   });
+  it("keeps the socket error until reconnection", () => {
+    const update = vi.fn(),
+      stop = new LiveTransport("ws://test").start(update);
+    fake.handlers.get("connection")!();
+    fake.decoder!("bad", vi.fn());
+    fake.handlers.get("error")!();
+    fake.handlers.get("close")!();
+    fake.decoder!(
+      JSON.stringify({ op: "publish", topic: "/x", msg: {} }),
+      vi.fn(),
+    );
+    expect(update).toHaveBeenLastCalledWith(
+      "disconnected",
+      expect.stringContaining("WebSocket"),
+    );
+    vi.advanceTimersByTime(3000);
+    expect(fake.connect).toHaveBeenCalledTimes(2);
+    expect(update).toHaveBeenLastCalledWith(
+      "connecting",
+      expect.stringContaining("WebSocket"),
+    );
+    fake.handlers.get("connection")!();
+    expect(update).toHaveBeenLastCalledWith("connected");
+    stop();
+  });
+  it("replays the latest message with its original timestamp", () => {
+    vi.setSystemTime(1000);
+    const transport = new LiveTransport("ws://test"),
+      first = vi.fn(),
+      second = vi.fn(),
+      next = vi.fn();
+    const a = transport.subscribe("/x", "X", first);
+    fake.handlers.get("/x")!(1);
+    vi.setSystemTime(2000);
+    fake.handlers.get("/x")!(2);
+    vi.setSystemTime(4000);
+    const b = transport.subscribe("/x", "X", second);
+    expect(second.mock.calls).toEqual([[2, 2000, true]]);
+    a();
+    expect(fake.send).toHaveBeenCalledOnce();
+    fake.handlers.get("/x")!(3);
+    expect(first).toHaveBeenCalledTimes(2);
+    expect(second).toHaveBeenLastCalledWith(3, 4000);
+    b();
+    const stop = transport.subscribe("/x", "X", next);
+    expect(next).not.toHaveBeenCalled();
+    stop();
+  });
+  it("rejects a conflicting type without interrupting the original listener", () => {
+    const transport = new LiveTransport("ws://test");
+    const first = vi.fn(),
+      wrong = vi.fn(),
+      error = vi.fn();
+    const stop = transport.subscribe("/x", "X", first);
+    const stopConflict = transport.subscribe("/x", "Y", wrong, 500, error);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("/x"));
+    stopConflict();
+    fake.handlers.get("/x")!(3);
+    expect(first).toHaveBeenCalledWith(3, Date.now());
+    expect(wrong).not.toHaveBeenCalled();
+    stop();
+  });
   it("reconnects with bounded backoff and cancels on cleanup", () => {
     const transport = new LiveTransport("ws://localhost:9090"),
       update = vi.fn(),
@@ -81,7 +143,7 @@ describe("connection lifecycle", () => {
       callback,
     );
     fake.handlers.get("/camera/image_raw")!({ width: 1 });
-    expect(callback).toHaveBeenCalledWith({ width: 1 });
+    expect(callback).toHaveBeenCalledWith({ width: 1 }, Date.now());
     expect(fake.send).toHaveBeenLastCalledWith(
       expect.objectContaining({
         op: "subscribe",
@@ -162,11 +224,21 @@ describe("connection lifecycle", () => {
       "connected",
       expect.stringContaining("receive error"),
     );
+    fake.decoder!(JSON.stringify({ op: "publish", topic: "/x" }), dispatch);
+    fake.decoder!(
+      JSON.stringify({ op: "fragment", id: "x", num: 0, total: 2, data: "{" }),
+      dispatch,
+    );
+    expect(update).toHaveBeenLastCalledWith(
+      "connected",
+      expect.stringContaining("receive error"),
+    );
     fake.decoder!(
       JSON.stringify({ op: "publish", topic: "/x", msg: { data: "ok" } }),
       dispatch,
     );
     expect(dispatch).toHaveBeenCalledOnce();
+    expect(update).toHaveBeenLastCalledWith("connected");
     stop();
   });
   it("reports unavailable rosapi on timeout", async () => {

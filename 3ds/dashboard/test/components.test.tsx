@@ -8,8 +8,13 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useSubscription, useTopics } from "../src/hooks";
-import type { Connection, Transport } from "../src/ros";
+import {
+  useConnection,
+  sampleStatus,
+  useSubscription,
+  useTopics,
+} from "../src/hooks";
+import type { Connection, Listener, Transport } from "../src/ros";
 import { mockMessage, mockTopics, mockTransport } from "../src/mock";
 import { MavrosPanel, PreflightPanel } from "../src/components/Telemetry";
 import { TopicsPanel } from "../src/components/Topics";
@@ -116,7 +121,8 @@ describe("React monitoring lifecycle", () => {
     expect(stops[0]).toHaveBeenCalledOnce();
     hook.rerender({ name: "/b", state: "disconnected" });
     expect(stops[1]).toHaveBeenCalledOnce();
-    expect(hook.result.current.value).toBeUndefined();
+    expect(hook.result.current.value).toEqual({ data: "x" });
+    expect(hook.result.current.historical).toBe(true);
     hook.unmount();
   });
   it("does not accept malformed telemetry or updates after cleanup", () => {
@@ -196,6 +202,7 @@ describe("React monitoring lifecycle", () => {
       "mavros_msgs/msg/State",
       expect.any(Function),
       500,
+      expect.any(Function),
     );
     view.unmount();
     expect(stop).toHaveBeenCalledOnce();
@@ -277,4 +284,148 @@ it("renders actual GPS/attitude/position shapes and masks stale readings", () =>
   view.rerender(<MavrosPanel {...props} now={18000} />);
   expect(screen.queryByText("-35.3632621°")).toBeNull();
   expect(screen.queryByText("90.0°")).toBeNull();
+  view.rerender(<MavrosPanel {...props} state="disconnected" />);
+  expect(screen.getByText("-35.3632621°")).toBeTruthy();
+  expect(screen.getByText("90.0°")).toBeTruthy();
+  expect(screen.getByText("0.19 m")).toBeTruthy();
+});
+
+it("preserves receipt time through retries and requires a new valid sample", () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(10000);
+  let emit!: Listener;
+  const transport: Transport = {
+    ...mockTransport,
+    subscribe: (_name, _type, cb) => {
+      emit = cb;
+      return vi.fn();
+    },
+  };
+  const parse = (value: unknown) => {
+    if (typeof value !== "number") throw Error("invalid");
+    return value;
+  };
+  const hook = renderHook(
+    (state: Connection) => useSubscription(transport, state, "/x", "x", parse),
+    { initialProps: "connected" as Connection },
+  );
+  act(() => emit(1));
+  expect(sampleStatus(hook.result.current, 15000, true)).not.toContain("STALE");
+  const late = emit;
+  hook.rerender("disconnected");
+  act(() => late(2));
+  expect(sampleStatus(hook.result.current, 11000, false)).toBe("Disconnected");
+  hook.rerender("connecting");
+  hook.rerender("connected");
+  expect(sampleStatus(hook.result.current, 11000, true)).toContain(
+    "Historical",
+  );
+  expect(sampleStatus(hook.result.current, 15001, true)).toContain("STALE");
+  act(() => emit(null));
+  expect(hook.result.current).toMatchObject({
+    value: 1,
+    received: 10000,
+    historical: true,
+    error: expect.stringContaining("invalid"),
+  });
+  vi.setSystemTime(17000);
+  act(() => emit(3));
+  expect(hook.result.current).toMatchObject({
+    value: 3,
+    received: 17000,
+    historical: false,
+    times: [17000],
+  });
+  expect(hook.result.current.error).toBeUndefined();
+});
+
+it("isolates connection updates and same-topic samples by transport", () => {
+  function endpoint() {
+    let update!: Parameters<Transport["start"]>[0];
+    let emit!: Listener;
+    const transport: Transport = {
+      ...mockTransport,
+      start(cb) {
+        update = cb;
+        return vi.fn();
+      },
+      subscribe(_n, _t, cb) {
+        emit = cb;
+        return vi.fn();
+      },
+    };
+    return {
+      transport,
+      connect: () => update("connected"),
+      send: (value: string) => emit(value),
+    };
+  }
+  const a = endpoint(),
+    b = endpoint();
+  const hook = renderHook(
+    (transport: Transport) => {
+      const connection = useConnection(transport);
+      const sample = useSubscription(
+        transport,
+        connection.state,
+        "/x",
+        "x",
+        identity,
+      );
+      return { connection, sample };
+    },
+    { initialProps: a.transport },
+  );
+  act(() => a.connect());
+  act(() => a.send("A"));
+  expect(hook.result.current.sample.value).toBe("A");
+  hook.rerender(b.transport);
+  act(() => {
+    a.connect();
+    a.send("late");
+  });
+  expect(hook.result.current.connection.state).toBe("connecting");
+  expect(hook.result.current.sample.value).toBeUndefined();
+  act(() => b.connect());
+  expect(hook.result.current.sample.value).toBeUndefined();
+  act(() => {
+    b.send("B");
+    a.send("late");
+  });
+  expect(hook.result.current.sample.value).toBe("B");
+});
+
+it("renders a local subscription conflict alongside working telemetry", () => {
+  const transport: Transport = {
+    ...mockTransport,
+    subscribe(name, _type, cb, _rate, onError) {
+      if (name === "/mavros/state")
+        onError?.("Conflicting types for /mavros/state");
+      else
+        cb({
+          status: { status: 0 },
+          latitude: 42,
+          longitude: 12,
+          altitude: 100,
+        });
+      return vi.fn();
+    },
+  };
+  render(
+    <MavrosPanel
+      transport={transport}
+      state="connected"
+      topics={[
+        ...mockTopics,
+        {
+          name: "/mavros/global_position/global",
+          type: "sensor_msgs/msg/NavSatFix",
+        },
+      ]}
+      now={Date.now()}
+      preflight="/preflight"
+    />,
+  );
+  expect(screen.getByText(/Conflicting types for/)).toBeTruthy();
+  expect(screen.getByText("42.0000000°")).toBeTruthy();
 });

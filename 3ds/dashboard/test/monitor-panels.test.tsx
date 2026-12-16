@@ -162,6 +162,26 @@ describe("temperature provenance and sensor availability", () => {
       gpu,
     }),
   });
+  it("keeps same-label readings distinct and historical until a new report", () => {
+    const p = props(),
+      view = render(<TemperaturePanel {...p} />);
+    const readings = [
+      { id: "/a", sensor: "CPU", celsius: 40 },
+      { id: "/b", sensor: "CPU", celsius: 42 },
+    ];
+    emit("/dashboard/temperatures", message(readings, []));
+    expect(screen.getAllByText("CPU")).toHaveLength(3);
+    expect(screen.getByTitle("/a").textContent).toContain("40.0 °C");
+    expect(screen.getByTitle("/b").textContent).toContain("42.0 °C");
+    view.rerender(<TemperaturePanel {...p} state="disconnected" />);
+    expect(screen.getByTitle("/b").textContent).toContain("Last report");
+    view.rerender(<TemperaturePanel {...p} />);
+    expect(screen.getByText(/Historical/)).toBeTruthy();
+    expect(screen.queryByText("42.0 °C")).toBeNull();
+    emit("/dashboard/temperatures", message([...readings].reverse(), []));
+    expect(screen.getByText("42.0 °C")).toBeTruthy();
+    expect(screen.queryByText(/Historical/)).toBeNull();
+  });
   it("renders separate Celsius sensors and source; clears stale and missing readings", () => {
     const p = props(),
       view = render(<TemperaturePanel {...p} />);

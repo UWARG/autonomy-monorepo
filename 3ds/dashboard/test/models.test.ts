@@ -117,3 +117,24 @@ describe("bounded image conversion", () => {
       expect(() => parseImage(value)).toThrow();
   });
 });
+
+it("keeps distinct sensor IDs and supports legacy v1 labels", () => {
+  const parse = (ids: unknown[]) =>
+    parseTemperatures({
+      data: JSON.stringify({
+        version: 1,
+        host: "test",
+        source: "fixture",
+        stamp: 1,
+        cpu: ids.map((id) => ({ id, sensor: "CPU", celsius: 42 })),
+        gpu: [],
+      }),
+    }).cpu;
+  expect(parse(["a", "b"]).map((r) => r.id)).toEqual(["a", "b"]);
+  expect(parse([undefined, undefined]).map((r) => r.id)).toEqual([
+    "legacy:cpu:0",
+    "legacy:cpu:1",
+  ]);
+  expect(() => parse(["a", "a"])).toThrow(/sensor ID/);
+  expect(() => parse([""])).toThrow(/sensor ID/);
+});

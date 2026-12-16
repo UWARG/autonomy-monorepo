@@ -41,6 +41,7 @@ def read_temperatures(sys_root: Path = Path("/sys")) -> dict:
                 continue
             seen.add(resolved)
             result[kind].append({
+                "id": str(resolved),
                 "sensor": f"{name}:{label or sensor.name}", "celsius": temperature,
             })
         except (OSError, ValueError):

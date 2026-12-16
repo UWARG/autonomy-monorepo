@@ -39,8 +39,8 @@ export const mockMessage = (name: string): unknown => {
         stamp: Date.now() / 1000,
         host: "MOCK companion",
         source: "Synthetic fixture",
-        cpu: [{ sensor: "mock CPU", celsius: 48.5 }],
-        gpu: [{ sensor: "mock GPU", celsius: 44 }],
+        cpu: [{ id: "/mock/cpu", sensor: "mock CPU", celsius: 48.5 }],
+        gpu: [{ id: "/mock/gpu", sensor: "mock GPU", celsius: 44 }],
       }),
     };
   if (name === "/preflight/diagnostics")

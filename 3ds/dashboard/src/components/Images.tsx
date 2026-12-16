@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useSubscription, sampleStatus } from "../hooks";
+import { isCurrent, useSubscription, sampleStatus } from "../hooks";
 import { parseImage } from "../images";
 import { Panel, type MonitorProps } from "./Telemetry";
 import { EmptyState, StatusLine } from "./Presentation";
@@ -23,6 +23,7 @@ export function ImagesPanel(props: MonitorProps) {
     parseImage,
     500,
   );
+  const receiving = !decodeError && isCurrent(sample, props.now, props.state);
   const canvas = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     setDecodeError(false);
@@ -66,27 +67,14 @@ export function ImagesPanel(props: MonitorProps) {
           !!selected && !topic,
         )}
       >
-        {sample.value &&
-        !sample.error &&
-        !decodeError &&
-        props.state === "connected" &&
-        sample.received &&
-        props.now - sample.received <= 5000
-          ? " · Receiving frames"
-          : ""}
-        · ≤2 frames/s
+        {receiving ? " · Receiving frames" : ""}· ≤2 frames/s
       </StatusLine>
       <div className={`image ${sample.value ? "has-frame" : "no-frame"}`}>
-        {sample.value &&
-          (sample.error ||
-            decodeError ||
-            props.state !== "connected" ||
-            !sample.received ||
-            props.now - sample.received > 5000) && (
-            <span className="frame-history">
-              Last received frame · not current
-            </span>
-          )}
+        {sample.value && !receiving && (
+          <span className="frame-history">
+            Last received frame · not current
+          </span>
+        )}
         {sample.value?.src ? (
           <img
             src={sample.value.src}

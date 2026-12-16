@@ -32,3 +32,19 @@ class SensorTests(unittest.TestCase):
     def test_missing_sensors(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(read_temperatures(Path(tmp)), {"cpu": [], "gpu": []})
+
+    def test_same_label_distinct_paths_and_duplicate_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            thermal = root / "class/thermal"
+            paths = []
+            for index in range(2):
+                zone = thermal / f"thermal_zone{index}"
+                zone.mkdir(parents=True)
+                (zone / "type").write_text("CPU")
+                (zone / "temp").write_text("41000")
+                paths.append(str((zone / "temp").resolve()))
+            (thermal / "thermal_zone2").symlink_to(thermal / "thermal_zone0")
+            readings = read_temperatures(root)["cpu"]
+            self.assertEqual([r["id"] for r in readings], paths)
+            self.assertEqual([r["sensor"] for r in readings], ["CPU:temp"] * 2)

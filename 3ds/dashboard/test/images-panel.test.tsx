@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ImagesPanel } from "../src/components/Images";
 import { mockTransport } from "../src/mock";
 import type { MonitorProps } from "../src/components/Telemetry";
+import type { Listener } from "../src/ros";
 
 const draw = vi.fn();
 beforeEach(() => {
@@ -34,14 +35,12 @@ afterEach(() => {
   draw.mockClear();
 });
 function setup() {
-  const callbacks = new Map<string, (value: unknown) => void>();
+  const callbacks = new Map<string, Listener>();
   const stops = [vi.fn(), vi.fn(), vi.fn()];
-  const subscribe = vi.fn(
-    (name: string, _type: string, callback: (value: unknown) => void) => {
-      callbacks.set(name, callback);
-      return stops[subscribe.mock.calls.length - 1];
-    },
-  );
+  const subscribe = vi.fn((name: string, _type: string, callback: Listener) => {
+    callbacks.set(name, callback);
+    return stops[subscribe.mock.calls.length - 1];
+  });
   const props: MonitorProps = {
     transport: { ...mockTransport, subscribe },
     state: "connected",
@@ -79,6 +78,25 @@ describe("image rendering and subscription lifecycle", () => {
     expect([...draw.mock.calls[0][0].data]).toEqual([
       0, 0, 0, 255, 0, 0, 0, 255,
     ]);
+  });
+  it("labels replayed frames by original age until a live frame arrives", () => {
+    const { callbacks, props, view } = setup();
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "/a" } });
+    const frame = {
+      width: 1,
+      height: 1,
+      step: 3,
+      encoding: "rgb8",
+      data: [0, 0, 0],
+    };
+    act(() => callbacks.get("/a")!(frame, props.now - 3000, true));
+    expect(screen.getByText(/Historical · 3s since receipt/)).toBeTruthy();
+    expect(screen.getByText(/Last received frame/)).toBeTruthy();
+    expect(screen.queryByText(/Receiving frames/)).toBeNull();
+    view.rerender(<ImagesPanel {...props} now={props.now + 3000} />);
+    expect(screen.getByText(/STALE · 6s since receipt/)).toBeTruthy();
+    act(() => callbacks.get("/a")!(frame, props.now + 3000));
+    expect(screen.getByText(/Receiving frames/)).toBeTruthy();
   });
   it("does not churn subscriptions, switches topics, disconnects, reconnects and unmounts", () => {
     const { subscribe, stops, props, view } = setup();

@@ -110,8 +110,18 @@ URL-encode query values when constructing links. No endpoint settings are saved
 to localStorage. Automatic retry backs off from 1 to 30 seconds; discovery refreshes
 every 10 seconds. Failed discovery or a bridge disconnect keeps the last topic
 list with a stale warning until discovery succeeds. Changing the endpoint clears
-that list. Missing, invalid, disconnected or >5-second-old samples are
-identified explicitly. Receipt age uses the browser clock; source time is ROS time.
+that list and all samples.
+
+After a disconnect, panels keep the last valid reading and its original browser
+receipt time. Reconnecting or opening a second view of a topic shows that
+reading as historical until a new valid message arrives. Readings older than five
+seconds are stale. The overview and preflight result use only current data.
+Source timestamps use ROS time.
+
+WebSocket errors stay visible until the bridge reconnects. A complete, valid
+publication or service response clears a decoding error. If two panels request
+different types for one topic, the second panel shows the conflict and the
+first keeps receiving messages.
 
 ## Data sources
 
@@ -141,7 +151,12 @@ pass covers only the supplied checks; it never replaces autopilot pre-arm checks
 Do not interpret unrelated OK entries on general `/diagnostics` as flight readiness.
 
 Temperature readings come from identified CPU/GPU thermal/hwmon sensor files on
-the monitoring host. Missing/unreadable/unsupported sensors give empty arrays,
+the monitoring host. Each JSON v1 reading has an `id` (resolved sysfs file
+path on that host), a readable `sensor` label and a numeric `celsius` value.
+Labels can repeat. IDs must be unique and nonempty. For older v1 messages
+without IDs, the dashboard uses each reading’s position in the CPU or GPU
+array. This fallback cannot identify a sensor after the array is reordered.
+Missing/unreadable/unsupported sensors give empty arrays,
 not substitute temperatures. Browser hardware readings are never used. Physical
 companion sensor labels and permissions still need hardware verification.
 
