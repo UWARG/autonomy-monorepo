@@ -86,11 +86,50 @@ so losing power only costs the last split. Edit `_RECORDED_TOPICS` to change
 what is recorded. Raw camera topics are left out because of their size.
 
 ```bash
-ros2 bag info /ros_ws/data/bags/<bag>                      # inside the container
-scp -r <user>@<drone-ip>:<path-to-repo>/airside/data/bags .  # copy off the drone
+ros2 bag info /ros_ws/data/bags/<bag>   # inside the container
 ```
 
 Message timestamps are the airside computer's system clock, not GPS time.
+
+#### Pulling bags over a cable
+
+One-time setup on the Pi (the host OS, not the container):
+
+```bash
+sudo airside/scripts/setup_bag_link.sh --dry-run   # show what would change
+sudo airside/scripts/setup_bag_link.sh
+```
+
+This puts the Pi's Ethernet port in NetworkManager shared mode: a laptop
+plugged into it gets an address automatically and reaches the Pi at
+`10.42.0.1`. While it is on, that port can't connect the Pi to a router.
+Wi-Fi is not touched. `--undo` reverts it.
+
+Then, from the repo root on any laptop (Linux, macOS, or Windows with its
+built-in OpenSSH client; use `python` instead of `python3` on Windows):
+
+```bash
+python3 airside/scripts/pull_bags.py --user <pi-user>
+```
+
+Pick bags from the list (`1,3-5`, `1 2` or `all`). They are saved to
+`./bags/`. Running the same command again resumes an interrupted download and
+skips files already downloaded. Pass `--remote-dir` if the repo on the Pi is
+not at `~/autonomy-monorepo`. To stop typing the Pi's password, run
+`ssh-copy-id <pi-user>@10.42.0.1` once (Linux, macOS).
+
+The status column shows `complete`, `recording`, or `incomplete` (the
+recorder did not stop cleanly, e.g. a power cut). Incomplete bags have no
+usable `metadata.yaml` and may need `ros2 bag reindex <bag> -s mcap` before
+`ros2 bag play`.
+
+To try it without a drone, generate fake bags and pull them from a local SSH
+server:
+
+```bash
+python3 airside/scripts/make_fake_bags.py ~/fake_bags
+python3 airside/scripts/pull_bags.py --host localhost --remote-dir ~/fake_bags
+```
 
 ## Developer Guide
 
