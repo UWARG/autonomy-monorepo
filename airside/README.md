@@ -93,42 +93,71 @@ Message timestamps are the airside computer's system clock, not GPS time.
 
 #### Pulling bags over a cable
 
-One-time setup on the Pi (the host OS, not the container):
+Plug a laptop into the Pi's Ethernet port and download bags with one command.
+Works on Linux, macOS and Windows; the laptop only needs Python 3.7+ and the
+`ssh`/`sftp` that ship with the OS (on Windows, use `py` or `python` instead
+of `python3`). The single file `airside/scripts/pull_bags.py` is enough.
+
+**One-time setup on the Pi** (host OS, not the container):
 
 ```bash
-sudo airside/scripts/setup_bag_link.sh --dry-run   # show what would change
-sudo airside/scripts/setup_bag_link.sh
+sudo bash airside/scripts/setup_bag_link.sh --dry-run   # show what would change
+sudo bash airside/scripts/setup_bag_link.sh
 ```
 
 This puts the Pi's Ethernet port in NetworkManager shared mode: a laptop
 plugged into it gets an address automatically and reaches the Pi at
-`10.42.0.1`. While it is on, that port can't connect the Pi to a router.
-Wi-Fi is not touched. `--undo` reverts it.
+`10.42.0.1`. It stays on across reboots. `--undo` removes it (then reboot to
+get normal Ethernet back).
 
-Then, from the repo root on any laptop (Linux, macOS, or Windows with its
-built-in OpenSSH client; use `python` instead of `python3` on Windows):
+> **Never plug the Pi's Ethernet into a shared network** (lab switch, wall
+> jack) while this is set up: it would hand out addresses to everyone there.
+
+**Pulling bags**, from the repo root on the laptop:
 
 ```bash
-python3 airside/scripts/pull_bags.py --user <pi-user>
+python3 airside/scripts/pull_bags.py --user PI_LOGIN
 ```
 
-Pick bags from the list (`1,3-5`, `1 2` or `all`). They are saved to
-`./bags/`. Running the same command again resumes an interrupted download and
-skips files already downloaded. Pass `--remote-dir` if the repo on the Pi is
-not at `~/autonomy-monorepo`. To stop typing the Pi's password, run
-`ssh-copy-id <pi-user>@10.42.0.1` once (Linux, macOS).
+Replace `PI_LOGIN` with the Pi's login name. The first time, type `yes` to
+trust the Pi. You'll be asked for the Pi's password twice: once to list the
+bags, once to download. Pick bags from the list (`1,3-5`, `1 2` or `all`).
+They are saved to `./bags/` (git-ignored). Running the same command again
+resumes an interrupted download and skips finished files.
+
+If the repo on the Pi isn't at `~/autonomy-monorepo`, pass the Pi's bags
+folder: `--remote-dir /home/PI_LOGIN/<repo>/airside/data/bags`. Use the full
+path: a `~` would be expanded on the laptop, not the Pi.
 
 The status column shows `complete`, `recording`, or `incomplete` (the
-recorder did not stop cleanly, e.g. a power cut). Incomplete bags have no
-usable `metadata.yaml` and may need `ros2 bag reindex <bag> -s mcap` before
-`ros2 bag play`.
+recorder didn't stop cleanly, e.g. a power cut). Bags without a usable
+`metadata.yaml` may need `ros2 bag reindex <bag folder> -s mcap` on a machine
+with ROS 2 (e.g. the airside container) before `ros2 bag play`. Bag names are
+UTC; the start column is your local time. The Pi has no clock battery, so
+names and times can be off after a power cut.
 
-To try it without a drone, generate fake bags and pull them from a local SSH
-server:
+> **Unplug from the drone before `ros2 bag play`.** Replaying while connected
+> can send recorded commands (setpoints, abort) to the live drone.
+
+**If it can't connect:**
+
+- Wait ~20 s after plugging in, and check the laptop's Ethernet is set to get
+  its address automatically (DHCP). `ping 10.42.0.1` should answer.
+- `Permission denied`: wrong `--user` or password.
+- `REMOTE HOST IDENTIFICATION HAS CHANGED`: a different or re-flashed Pi.
+  Run `ssh-keygen -R 10.42.0.1`.
+
+**Skipping the password:** create a key once with `ssh-keygen -t ed25519`,
+then copy it to the Pi. Linux/macOS: `ssh-copy-id PI_LOGIN@10.42.0.1`.
+Windows (PowerShell):
+`type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh PI_LOGIN@10.42.0.1 "mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"`
+
+**Trying it without a drone** (Linux, macOS or WSL, with an SSH server running
+locally, e.g. `sudo service ssh start`):
 
 ```bash
-python3 airside/scripts/make_fake_bags.py ~/fake_bags
-python3 airside/scripts/pull_bags.py --host localhost --remote-dir ~/fake_bags
+python3 airside/scripts/make_fake_bags.py "$HOME/fake_bags"
+python3 airside/scripts/pull_bags.py --host localhost --remote-dir "$HOME/fake_bags"
 ```
 
 ## Developer Guide

@@ -10,3 +10,5 @@ build/
 *.egg-info/
 .vscode/
 
+# Rosbags downloaded by airside/scripts/pull_bags.py
+/bags/

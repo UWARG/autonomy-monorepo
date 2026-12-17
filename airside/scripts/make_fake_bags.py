@@ -146,6 +146,7 @@ def main():
         help="filler size per recorded second (default 20000, ~6 MB per 5 min split)",
     )
     args = parser.parse_args()
+    args.out = args.out.expanduser()  # PowerShell and cmd don't expand ~
 
     # Never write into a non-empty directory: this could be run on the Pi,
     # where data/bags holds real flights.

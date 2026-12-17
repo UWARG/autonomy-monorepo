@@ -12,7 +12,9 @@ Standard library only, Python 3.7+.
 """
 
 import argparse
+import hashlib
 import json
+import os
 import re
 import shlex
 import signal
@@ -34,6 +36,15 @@ _CONNECT_OPTS = ["-o", "ConnectTimeout=5"]
 _BAG_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 _FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\.mcap|metadata\.yaml")
 _UNSAFE_PATH_CHARS = re.compile(r'["\\\x00-\x1f\x7f]')
+# The bags folder path the Pi reports: plain characters only, and short. sftp
+# splits command lines longer than ~2000 bytes, and the overflow would run as
+# a separate command.
+_REMOTE_ROOT = re.compile(r"/[A-Za-z0-9._/ ~+@-]{0,900}")
+_MAX_SFTP_LINE = 1900
+# Files are compared by a fingerprint of their first 64 KB, taken on the Pi and
+# locally, to tell whether a local copy is the start of the same file.
+_HEAD_BYTES = 65536
+_HEAD = re.compile(r"[0-9a-f]{64}")
 # Device names Windows reserves in any folder (COM1.mcap would open a serial port).
 _WINDOWS_RESERVED = re.compile(r"(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\..*)?", re.IGNORECASE)
 _STATUSES = ("complete", "incomplete", "recording", "empty", "unreadable")
@@ -62,7 +73,8 @@ def valid_bag(bag):
                  or (isinstance(bag["duration_s"], (int, float)) and 0 <= bag["duration_s"] < 1e9))
             and isinstance(bag["files"], list)
             and all(isinstance(f, dict) and is_int(f.get("size")) and f["size"] >= 0
-                    and is_int(f.get("mtime_ns")) for f in bag["files"])
+                    and isinstance(f.get("head"), str) and _HEAD.fullmatch(f["head"])
+                    for f in bag["files"])
             and is_int(bag["size"])
         )
     except (KeyError, TypeError):
@@ -72,10 +84,15 @@ def valid_bag(bag):
 # compatible with old Python 3 and free of third-party imports. One bad bag
 # must never stop the others from being listed.
 REMOTE_LISTER = r'''
-import json, os, sys, time
+import hashlib, json, os, sys, time
 from datetime import datetime, timezone
 
 RECORDING_WINDOW_S = 30
+HEAD_BYTES = 65536
+
+def head(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read(HEAD_BYTES)).hexdigest()
 
 def parse_metadata(text):
     start_ns = duration_ns = None
@@ -151,8 +168,8 @@ def describe(path, name, now):
         start_ns = start_from_name(name)
     sizes = []
     for f in files:
-        st = os.stat(os.path.join(path, f))
-        sizes.append({"name": f, "size": st.st_size, "mtime_ns": int(st.st_mtime * 1e9)})
+        full = os.path.join(path, f)
+        sizes.append({"name": f, "size": os.path.getsize(full), "head": head(full)})
     return {
         "name": name,
         "status": status,
@@ -191,10 +208,10 @@ if result["is_dir"]:
             result["bags"].append({"name": name, "status": "unreadable", "error": str(err),
                                    "start_ns": None, "duration_s": None, "size": 0, "files": []})
     # The MCAP writer buffers chunks, so a live bag's files can go a while
-    # without changing. If the recorder is running, the newest unfinished bag
-    # is the one it is writing.
-    # Pick it by file time, not name: the name comes from the clock, which
-    # can jump backwards after a reboot on a Pi with no clock battery.
+    # without changing. If the recorder is running, the most recently written
+    # unfinished bag is taken to be the one it is writing. This can pick the
+    # wrong bag after the Pi's clock jumps backwards; the label only changes
+    # messages, not what gets downloaded.
     live = [b for b in result["bags"] if b["status"] in ("recording", "empty")]
     unfinished = [b for b in result["bags"] if b["status"] == "incomplete"]
     if not any(b["status"] == "recording" for b in live) and unfinished and recorder_running():
@@ -235,9 +252,12 @@ def list_remote(args):
         sys.exit("ssh not found. Install OpenSSH (built into Windows 10+, macOS, Linux).")
     if result.returncode == 255:
         sys.exit(
-            f"Could not connect to {target}.\n"
-            "Check the cable is plugged in, the host and user are right, "
-            "and that you can run: ssh " + " ".join([*port_opts, target])
+            f"Could not connect to {target}. Read ssh's message above:\n"
+            "  - timed out / no route: check the cable, wait ~20 s after plugging in,\n"
+            "    and that your laptop's Ethernet gets its address automatically\n"
+            "  - Permission denied: wrong --user or password\n"
+            "  - REMOTE HOST IDENTIFICATION HAS CHANGED: a different or re-flashed Pi;\n"
+            f"    run: ssh-keygen -R {args.host}"
         )
     if result.returncode != 0:
         sys.exit(
@@ -246,7 +266,7 @@ def list_remote(args):
         )
     try:
         return json.loads(result.stdout)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         sys.exit(
             f"Unexpected output from {target} instead of a bag list:\n"
             f"{clean(result.stdout[:500])}\n"
@@ -304,7 +324,8 @@ def usable_bags(listing):
             notes.append(f"skipped {name}: cannot be read on the Pi ({clean(bag.get('error'))})")
         elif bag["status"] == "empty":
             empty += 1
-        elif not all(safe_name(f.get("name"), _FILE_NAME) for f in bag["files"]):
+        elif (not all(safe_name(f.get("name"), _FILE_NAME) for f in bag["files"])
+              or len({f["name"].lower() for f in bag["files"]}) != len(bag["files"])):
             notes.append(f"skipped {name}: contains unexpected file names")
         else:
             usable.append(bag)
@@ -362,25 +383,10 @@ def ask_selection(count):
             print(f"  {err}")
 
 
-# Per-bag record of each file's size and modified time on the Pi when it was
-# downloaded, so a file that changed on the Pi is fetched again rather than
-# trusted or appended to.
-_STATE_FILE = ".pull_bags_state.json"
-
-
-def load_state(bag_dir):
-    try:
-        state = json.loads((bag_dir / _STATE_FILE).read_text())
-        return state if isinstance(state, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def save_state(bag_dir, state):
-    bag_dir.mkdir(parents=True, exist_ok=True)
-    tmp = bag_dir / (_STATE_FILE + ".tmp")
-    tmp.write_text(json.dumps(state))
-    tmp.replace(bag_dir / _STATE_FILE)
+def local_head(path, size):
+    """Fingerprint of the first min(64 KB, size) bytes of a local file."""
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read(min(_HEAD_BYTES, size))).hexdigest()
 
 
 def plan_downloads(bags, out_dir):
@@ -388,31 +394,28 @@ def plan_downloads(bags, out_dir):
     Work out which files still need fetching.
 
     Returns a list of (bag, file_info, local_path, have_bytes, restart) and the
-    number of files already complete locally. restart means the local copy
-    can't be trusted as a prefix of the Pi's file and must be replaced.
+    number of files already complete locally. A local copy is kept (and
+    resumed if short) only if it starts with the same bytes as the Pi's file;
+    rosbag files are only ever appended to, so a matching start means the same
+    file. Anything else, such as an older bag with the same name, starts over.
     """
     todo, done = [], 0
     for bag in bags:
         bag_dir = out_dir / bag["name"]
-        state = load_state(bag_dir)
         for f in bag["files"]:
             local = bag_dir / f["name"]
             if f["size"] == 0 and not local.exists():
                 bag_dir.mkdir(parents=True, exist_ok=True)
                 local.touch()  # sftp has nothing to send for an empty file
             have = local.stat().st_size if local.is_file() else 0
-            seen = state.get(f["name"])
-            same = isinstance(seen, list) and seen == [f["size"], f["mtime_ns"]]
-            growing = bag["status"] == "recording" and f["name"] != "metadata.yaml"
-            if have == f["size"] and (same or seen is None):
-                done += 1  # no record means an older download; trust the size
-            elif growing and have >= f["size"]:
+            same_start = (have >= min(_HEAD_BYTES, f["size"])
+                          and local_head(local, f["size"]) == f["head"])
+            if same_start and have == f["size"]:
                 done += 1
+            elif same_start and have < f["size"]:
+                todo.append((bag, f, local, have, False))
             else:
-                # Resume only a copy of this exact version of the file, or of
-                # a file that is still being recorded (it only grows).
-                restart = have > f["size"] or (have > 0 and not same and not growing)
-                todo.append((bag, f, local, 0 if restart else have, restart))
+                todo.append((bag, f, local, 0, have > 0))
     return todo, done
 
 
@@ -427,8 +430,14 @@ def build_commands(todo, remote_root):
     commands = []
     for bag, f, local, _, _ in todo:
         remote = f"{remote_root}/{bag['name']}/{f['name']}"
+        # abspath rather than resolve(): resolve() fails on some Windows drives
+        # (Google Drive, RAM disks) on Python 3.7-3.9.
+        target = Path(os.path.abspath(local)).as_posix()
         # get -a appends to what is there, or downloads in full if nothing is.
-        commands.append(f"get -a {sftp_quote(remote)} {sftp_quote(local.resolve().as_posix())}")
+        line = f"get -a {sftp_quote(remote)} {sftp_quote(target)}"
+        if len(line.encode("utf-8")) > _MAX_SFTP_LINE:
+            raise ValueError(f"path too long for sftp: {ascii(target)}")
+        commands.append(line)
     commands.append("bye")
     return "\n".join(commands) + "\n"
 
@@ -472,15 +481,10 @@ def run_sftp(args, todo, remote_root):
     except ValueError as err:
         sys.exit(f"Cannot download: {err}")
 
-    states = {}
-    for _, f, local, _, restart in todo:
+    for _, _, local, _, restart in todo:
         local.parent.mkdir(parents=True, exist_ok=True)
         if restart and local.exists():
             local.unlink()
-        state = states.setdefault(local.parent, load_state(local.parent))
-        state[f["name"]] = [f["size"], f["mtime_ns"]]
-    for bag_dir, state in states.items():
-        save_state(bag_dir, state)
 
     expected = sum(f["size"] for _, f, _, _, _ in todo)
     before = downloaded_bytes(todo)
@@ -489,9 +493,9 @@ def run_sftp(args, todo, remote_root):
     try:
         # Commands go in on stdin rather than with -b: batch mode turns off
         # password prompts. stdout is hidden because sftp echoes every command;
-        # errors still reach the terminal on stderr.
+        # errors (wrong password, lost connection) still reach the terminal.
         proc = subprocess.Popen(
-            ["sftp", "-q", *_CONNECT_OPTS, *port_opts, target],
+            ["sftp", *_CONNECT_OPTS, *port_opts, target],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             text=True,
@@ -537,22 +541,32 @@ def stop_process(proc):
 
 
 def verify(bags, out_dir):
-    """Compare local file sizes with what the Pi reported. Returns True if all match."""
+    """Compare local files with what the Pi reported. Returns True if all match."""
     ok = True
     for bag in bags:
+        bag_dir = out_dir / bag["name"]
         bad = []
+        # A bag without metadata.yaml may still be growing, so its files can
+        # end up longer than when they were listed.
+        growing = bag["status"] in ("recording", "incomplete")
         for f in bag["files"]:
-            local = out_dir / bag["name"] / f["name"]
+            local = bag_dir / f["name"]
             have = local.stat().st_size if local.is_file() else -1
-            good = have >= f["size"] if bag["status"] == "recording" else have == f["size"]
-            if not good:
+            if not (have >= f["size"] if growing else have == f["size"]):
                 bad.append(f["name"])
+        wanted = {f["name"] for f in bag["files"]}
+        extra = sorted(p.name for p in bag_dir.iterdir()
+                       if p.is_file() and not p.name.startswith(".") and p.name not in wanted)
         if bad:
             ok = False
-            print(f"  INCOMPLETE {bag['name']}: {', '.join(bad)} (run again to resume)")
+            print(f"  NOT FINISHED {bag['name']}: {', '.join(bad)} (run again to resume)")
+        elif extra:
+            ok = False
+            print(f"  CHECK        {bag['name']}: also has {', '.join(extra)}, which the Pi "
+                  "doesn't (an older bag with the same name?). Move them out before playing.")
         else:
             note = " (copied up to now, still recording)" if bag["status"] == "recording" else ""
-            print(f"  ok         {bag['name']}{note}")
+            print(f"  ok           {bag['name']}{note}")
     return ok
 
 
@@ -575,9 +589,9 @@ def main():
     if not isinstance(listing, dict):
         sys.exit("Unexpected bag list from the Pi.")
     remote_root = listing.get("bags_dir")
-    if (not isinstance(remote_root, str) or not remote_root.startswith("/")
-            or _UNSAFE_PATH_CHARS.search(remote_root) or clean(remote_root) != remote_root):
-        sys.exit(f"Refusing bags folder path from the Pi: {ascii(remote_root)}")
+    if not isinstance(remote_root, str) or not _REMOTE_ROOT.fullmatch(remote_root):
+        sys.exit(f"Refusing bags folder path from the Pi: {ascii(remote_root)[:200]}\n"
+                 "Use a --remote-dir with only plain letters, digits and / . _ - in it.")
     if listing.get("error"):
         sys.exit(f"Cannot read {remote_root} on {args.host}: {clean(listing['error'])}")
     if not listing.get("is_dir"):
@@ -595,7 +609,9 @@ def main():
         for note in notes:
             print(f"({note})")
     if not bags:
-        sys.exit(f"No bags to download in {remote_root} on {args.host}.")
+        sys.exit(f"No bags to download in {remote_root} on {args.host}.\n"
+                 "--remote-dir should be the folder that contains the airside_... "
+                 "bag folders, e.g. <repo on the Pi>/airside/data/bags")
 
     if args.select is not None:
         try:
@@ -626,13 +642,18 @@ def main():
         if code != 0 and downloaded_bytes(todo) == before:
             sys.exit(f"sftp failed (exit {code}) before downloading anything. See the error above.")
 
-    print(f"\nSaved to {out_dir.resolve()}")
+    print(f"\nSaved to {os.path.abspath(out_dir)}")
     ok = verify(chosen, out_dir)
-    if any(b["status"] in ("incomplete", "recording") for b in chosen):
+    unfinished = [b["name"] for b in chosen if b["status"] in ("incomplete", "recording")]
+    if unfinished:
         print(
-            "\nIncomplete or still-recording bags have no usable metadata.yaml. "
-            "They may need `ros2 bag reindex <bag> -s mcap` before `ros2 bag play`."
+            "\nNo usable metadata.yaml yet (recorder still running or didn't stop cleanly): "
+            + ", ".join(unfinished) + "\nOn a machine with ROS 2 (e.g. the airside container), "
+            "run `ros2 bag reindex <bag folder> -s mcap` before `ros2 bag play`."
         )
+    if chosen:
+        print("\nSafety: unplug from the drone before `ros2 bag play`. Replaying while "
+              "connected can send recorded commands to the live drone.")
     sys.exit(0 if ok else 1)
 
 
