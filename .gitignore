@@ -11,3 +11,5 @@ build/
 .vscode/
 .env
 
+# Rosbags downloaded by airside/scripts/pull_bags.py
+/bags/
