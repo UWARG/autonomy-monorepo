@@ -2,6 +2,7 @@
 
 import logging
 import sys
+from pathlib import Path
 
 import pybullet as p
 
@@ -75,7 +76,10 @@ class Object:
             sys.exit(1)
         scale = radius / 0.380861
         self.id = p.loadURDF(
-            "hoop.urdf", self.position, self.orientation, globalScaling=scale
+            str(Path(__file__).with_name("hoop.urdf")),
+            self.position,
+            self.orientation,
+            globalScaling=scale,
         )
 
     def initialize(self):

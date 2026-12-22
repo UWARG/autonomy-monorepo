@@ -1,17 +1,18 @@
 name = "sitl-plus"
-description = "WARG's SITL archtecture"
+description = "WARG's SITL architecture"
 
 depends_on = []
 
 [commands]
 setup = "docker compose build"
 build = "uv build"
-run = "docker compose up"
-compose-up = "docker compose up -d"
+run = "docker compose up --build --exit-code-from sitl-plus"
+compose-up = "docker compose up --build -d"
 compose-down = "docker compose down"
+logs = "docker compose logs -f"
 test = "uv run --extra dev pytest"
-rerun = "uv run rerun"
-rerun_airside = "uv run python tests/integration_tests/rerun_airside.py"
+rerun = "uv run --locked --only-group viewer rerun"
+rerun_airside = "uv run --no-project --with pymavlink==2.4.49 python examples/rerun_airside.py"
 lint = "uv run --extra dev ruff check ."
 
 [ci]

@@ -59,7 +59,7 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument(
                 "use_camera",
                 default_value=EnvironmentVariable("USE_CAMERA", default_value="true"),
-                description="Start the camera node (false for SITL, which has none)",
+                description="Start the camera node",
             ),
             ExecuteProcess(
                 cmd=[
@@ -131,7 +131,13 @@ def generate_launch_description() -> LaunchDescription:
                 executable="camera",
                 name="camera_node",
                 output="both",
-                parameters=[{"camera_type": "arducam"}],
+                parameters=[{
+                    "camera_type": EnvironmentVariable("CAMERA_TYPE", default_value="arducam"),
+                    "camera_port": ParameterValue(
+                        EnvironmentVariable("CAMERA_PORT", default_value="6000"),
+                        value_type=int,
+                    ),
+                }],
                 condition=IfCondition(LaunchConfiguration("use_camera")),
             ),
             Node(

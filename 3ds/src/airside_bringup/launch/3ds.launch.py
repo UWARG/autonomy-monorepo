@@ -2,6 +2,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import EnvironmentVariable, LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description() -> LaunchDescription:
@@ -60,6 +61,13 @@ def generate_launch_description() -> LaunchDescription:
                 executable="camera",
                 name="camera_node",
                 output="both",
+                parameters=[{
+                    "camera_type": EnvironmentVariable("CAMERA_TYPE", default_value="sim"),
+                    "camera_port": ParameterValue(
+                        EnvironmentVariable("CAMERA_PORT", default_value="6000"),
+                        value_type=int,
+                    ),
+                }],
                 respawn=True,
                 respawn_delay=2.0,
             ),

@@ -5,8 +5,9 @@ depends_on = ["utils"]
 
 [commands]
 setup = "uv sync"
-test = "uv run --extra dev pytest"
+test = "uv run --extra dev --extra sitl pytest"
+test-sitl = "uv run --locked --extra dev --extra sitl python -m pytest tests/test_sitl_camera.py"
 lint = "uv run --extra dev ruff check ."
 
 [ci]
-pr = ["lint"]
+pr = ["lint", "test-sitl"]

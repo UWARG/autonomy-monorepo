@@ -50,7 +50,7 @@ COPY camera/ /monorepo/camera/
 COPY gnc/ /monorepo/gnc/
 COPY utils/ /monorepo/utils/
 RUN pip install \
-    "/monorepo/camera[oakd,arducam]" \
+    "/monorepo/camera[oakd,arducam,sitl]" \
     /monorepo/gnc \
     /monorepo/utils
 

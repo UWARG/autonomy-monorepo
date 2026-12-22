@@ -7,13 +7,12 @@ import math
 import os
 import socket
 import struct
-import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pybullet as p
 import pybullet_data
-import rerun as rr
 from pymavlink.quaternion import Quaternion
 from pymavlink.rotmat import Vector3
 from scipy.spatial.transform import Rotation as R
@@ -31,40 +30,16 @@ logging.basicConfig(level=logging.INFO)
 RATE_HZ = int(os.getenv("SIM_RATE_HZ", "800"))
 TIME_STEP = 1.0 / RATE_HZ
 GRAVITY_MSS = 9.80665
-STREAM_RATE=50
+POSE_STEPS = 50
+CAMERA_STEPS = max(1, round(RATE_HZ / constants.CAMERA_FPS))
+RANGE_STEPS = max(1, round(RATE_HZ / constants.RANGE_FINDER_FPS))
 MISSED_FRAMES_ALLOWED = 5
 TELEM_PORT = 4000
-HOST = os.getenv("SENSOR_HOST")
-if HOST is None:
-    raise ValueError("SENSOR_HOST is not set")
-
-physicsClient = p.connect(p.DIRECT)
-p.setTimeStep(TIME_STEP)
-p.setGravity(0, 0, -GRAVITY_MSS)
-p.setRealTimeSimulation(0)
-p.setAdditionalSearchPath(pybullet_data.getDataPath())
-if len(sensor_ports.CAMERA_PORTS) < 2:
-    p.configureDebugVisualizer(p.COV_ENABLE_GUI, 1)
-else:
-    p.configureDebugVisualizer(p.COV_ENABLE_GUI, 0)
-
-ENV_ID = p.loadURDF("plane.urdf")
-
-object_ids = list(range(p.getNumBodies()))
-print(f"All Object IDs: {object_ids}")
-
-state.dir_path = Path(os.path.dirname(os.path.abspath(__file__))).joinpath(
-    "ardupilot/libraries/SITL/examples/JSON/pybullet/models"
-)
+PRINT_FRAME_COUNT = 1000
+SERVO_PACKET = struct.Struct("<HHI16H")
 
 time_now = 0.0  # pylint: disable=invalid-name
 last_velocity = None  # pylint: disable=invalid-name
-vehicle = None
-
-rr.init("sitl-plus")
-rr.connect_grpc("rerun+http://host.docker.internal:9876/proxy")
-cameras = []
-range_finders = []
 
 
 def vector_to_AP(vec):  # pylint: disable=invalid-name
@@ -82,7 +57,7 @@ def quaternion_to_AP(quaternion):  # pylint: disable=invalid-name
     return Quaternion([quaternion[3], quaternion[0], -quaternion[1], -quaternion[2]])
 
 
-def physics_step(pwm_in):
+def physics_step(vehicle, pwm_in):
     """Advance the simulation one step and return telemetry."""
     global time_now, last_velocity
     vehicle.update(pwm_in)
@@ -118,87 +93,63 @@ def physics_step(pwm_in):
     )
 
 
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.bind(("", 9002))
-sock.settimeout(0.5)
-
-state.airside_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-state.airside_socket.settimeout(0.1)
-
-last_SITL_frame = -1
-connected = False  # pylint: disable=invalid-name
-rate_warned = False  # pylint: disable=invalid-name
-frame_count = 0  # pylint: disable=invalid-name
-frame_time = time.time()
-PRINT_FRAME_COUNT = 1000
-
-vehicle = Iris()
-
-print("Vehicle joints:")
-number_of_joints = p.getNumJoints(state.robot_id)
-for joint_number in range(number_of_joints):
-    info = p.getJointInfo(state.robot_id, joint_number)
-    print(f" {info[0]} : {info[1]}")
-
-for key, value in sensor_ports.CAMERA_PORTS.items():
-    cameras.append(
-        Camera(
-            attached_to_object=state.robot_id,
-            port=key,
-            direction=value["direction"],
-            fov=value["fov"],
-            near=value["near"],
-            far=value["far"],
-            height=value["height"],
-            width=value["width"],
-        )
-    )
-
-for key, value in sensor_ports.RANGE_FINDER_PORTS.items():
-    range_finders.append(
-        Range_Finder(port=key, direction=value["direction"], dist=value["dist"])
-    )
-
-logging.info("Created camera")
-logging.info("Created range finder")
-
-
-def update_camera_range_finder():
-    """Increment shared update counter for sensor threads."""
-    while True:
-        time.sleep(1 / constants.CAMERA_FPS)
-        state.update += 1
+def send_sensor_datagram(sock, data, address):
+    """Keep transient sensor delivery failures out of the physics exchange."""
+    try:
+        sock.sendto(data, address)
+    except OSError as error:
+        logging.debug("Dropping sensor packet to %s: %s", address, error)
 
 
 def main():
     """Run the PyBullet simulation loop."""
-    rr.log(
-        "drone",
-        rr.Boxes3D(
-            centers=[[0, 0, 0]],
-            half_sizes=[[1, 0.5, 0.2]],
-            colors=[[255, 0, 0]],
-            fill_mode="solid",
-        ),
-    )
-    update_thread = threading.Thread(target=update_camera_range_finder, daemon=True)
-    update_thread.start()
+    host = socket.gethostbyname(os.getenv("SENSOR_HOST") or "127.0.0.1")
+    rerun_url = os.getenv("RERUN_URL")
+    rr = None
+    if rerun_url:
+        import rerun as rr
 
-    global last_SITL_frame
-    global connected
-    global frame_count
-    global frame_time
-    global rate_warned
-
-    logging.info("Starting main loop")
-    for camera in cameras:
-        thread_camera = threading.Thread(target=camera.camera_thread, daemon=True)
-        thread_camera.start()
-    for range_finder in range_finders:
-        thread_range_finder = threading.Thread(
-            target=range_finder.range_thread, daemon=True
+        rr.init("sitl-plus")
+        rr.connect_grpc(rerun_url)
+        rr.log(
+            "drone",
+            rr.Boxes3D(
+                centers=[[0, 0, 0]],
+                half_sizes=[[1, 0.5, 0.2]],
+                colors=[[255, 0, 0]],
+                fill_mode="solid",
+            ),
         )
-        thread_range_finder.start()
+
+    p.connect(p.DIRECT)
+    p.setTimeStep(TIME_STEP)
+    p.setGravity(0, 0, -GRAVITY_MSS)
+    p.setRealTimeSimulation(0)
+    p.setAdditionalSearchPath(pybullet_data.getDataPath())
+    p.loadURDF("plane.urdf")
+
+    state.dir_path = (
+        Path(__file__).resolve().parent
+        / "ardupilot/libraries/SITL/examples/JSON/pybullet/models"
+    )
+    vehicle = Iris()
+    cameras = [
+        Camera(
+            attached_to_object=state.robot_id,
+            port=port,
+            direction=config["direction"],
+            fov=config["fov"],
+            near=config["near"],
+            far=config["far"],
+            height=config["height"],
+            width=config["width"],
+        )
+        for port, config in sensor_ports.CAMERA_PORTS.items()
+    ]
+    range_finders = [
+        Range_Finder(port=port, direction=config["direction"], dist=config["dist"])
+        for port, config in sensor_ports.RANGE_FINDER_PORTS.items()
+    ]
 
     objects = [
         Object("r2d2.urdf", position=[4, 6, 0], orientation=[0, 0, math.pi / 2]),
@@ -230,18 +181,28 @@ def main():
     for obj in objects:
         obj.initialize()
 
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("", 9002))
+    sensor_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sensor_socket.setblocking(False)
+    workers = ThreadPoolExecutor(max_workers=max(1, len(cameras)))
+    camera_jobs = {}
+    last_sitl_frame = -1
+    connected = False
+    rate_warned = False
+    frame_count = 0
+    frame_time = time.monotonic()
+    if ready_file := os.getenv("SITL_READY_FILE"):
+        Path(ready_file).touch()
+    logging.info("PyBullet ready on UDP 9002")
+
     while True:
-        try:
-            data, address = sock.recvfrom(100)
-        except OSError:
-            time.sleep(0.01)
-            continue
-        parse_format = "HHI16H"
-        if len(data) != struct.calcsize(parse_format):
+        data, address = sock.recvfrom(100)
+        if len(data) != SERVO_PACKET.size:
             print(f"Bad packet size: {len(data)}")
             continue
 
-        decoded = struct.unpack(parse_format, data)
+        decoded = SERVO_PACKET.unpack(data)
         magic = 18458
         if decoded[0] != magic:
             print(f"Incorrect magic: {decoded[0]}")
@@ -250,19 +211,14 @@ def main():
         frame_rate_hz = decoded[1]
         frame_number = decoded[2]
         pwm = decoded[3:]
-        keys = p.getKeyboardEvents()
-        for key_code, event_state in keys.items():
-            if key_code == ord("q") and event_state & p.KEY_WAS_TRIGGERED:
-                frame_number = 0
-
-        if frame_number < last_SITL_frame - MISSED_FRAMES_ALLOWED:
-            print(f"frame_number: {frame_number} last_SITL_frame: {last_SITL_frame}")
+        if frame_number < last_sitl_frame - MISSED_FRAMES_ALLOWED:
+            print(f"frame_number: {frame_number} last_sitl_frame: {last_sitl_frame}")
             vehicle.reset()
             print("Controller reset")
-        elif frame_number != last_SITL_frame + 1 and connected:
-            print(f"Missed {frame_number - last_SITL_frame - 1} frames")
+        elif frame_number != last_sitl_frame + 1 and connected:
+            print(f"Missed {frame_number - last_sitl_frame - 1} frames")
 
-        last_SITL_frame = frame_number
+        last_sitl_frame = frame_number
 
         if not connected:
             connected = True
@@ -270,7 +226,7 @@ def main():
 
         frame_count += 1
 
-        phys_time, gyro, accel, pos, euler, velo = physics_step(pwm)
+        phys_time, gyro, accel, pos, euler, velo = physics_step(vehicle, pwm)
 
         json_data = {
             "timestamp": phys_time,
@@ -279,33 +235,45 @@ def main():
             "attitude": euler,
             "velocity": velo,
         }
-        new_position = [pos[0], -pos[1], -pos[2]]
-        quaternion = R.from_euler("xyz", [euler[0], euler[1], euler[2]]).as_quat()
-        new_quaternion = [
-            quaternion[0],
-            -quaternion[1],
-            -quaternion[2],
-            quaternion[3],
-        ]
-        if frame_count % STREAM_RATE == 0:
-            rr.log("drone", rr.Transform3D(
-                translation=new_position,
-                rotation=rr.Quaternion(xyzw=new_quaternion),
-            ))
-        position = struct.pack(
-            "ffffff", pos[0], pos[1], pos[2], euler[0], euler[1], euler[2]
-        )
-        telem_data = sock.sendto(position, (HOST, TELEM_PORT))
-        if telem_data == -1:
-            logging.error("Failed to send data to %s", address)
-            continue
-        result = sock.sendto(
-            (json.dumps(json_data, separators=(",", ":")) + "\n").encode("ascii"),
+        sock.sendto(
+            ("\n" + json.dumps(json_data, separators=(",", ":")) + "\n").encode("ascii"),
             address,
         )
-        if result == -1:
-            logging.error("Failed to send data to %s", address)
-            continue
+        send_sensor_datagram(
+            sensor_socket, struct.pack("ffffff", *pos, *euler), (host, TELEM_PORT)
+        )
+
+        if frame_count % CAMERA_STEPS == 0:
+            for camera in cameras:
+                job = camera_jobs.get(camera)
+                if job is not None:
+                    if not job.done():
+                        continue  # Keep the pending frame intact while it is encoded.
+                    job.result()
+                camera.update()
+                camera.capture_image()
+                camera_jobs[camera] = workers.submit(camera.publish, host, rr)
+
+        if frame_count % RANGE_STEPS == 0:
+            for range_finder in range_finders:
+                range_finder.update()
+                send_sensor_datagram(
+                    sensor_socket,
+                    struct.pack("f", range_finder.range),
+                    (host, range_finder.port),
+                )
+                if rr is not None:
+                    rr.log(f"{range_finder.port}_range", rr.Scalars(range_finder.range))
+
+        if rr is not None and frame_count % POSE_STEPS == 0:
+            x, y, z, w = R.from_euler("xyz", euler).as_quat()
+            rr.log(
+                "drone",
+                rr.Transform3D(
+                    translation=[pos[0], -pos[1], -pos[2]],
+                    rotation=rr.Quaternion(xyzw=[x, -y, -z, w]),
+                ),
+            )
 
         if frame_count % PRINT_FRAME_COUNT == 0:
             if frame_rate_hz != RATE_HZ and not rate_warned:
@@ -316,7 +284,7 @@ def main():
                     RATE_HZ,
                 )
                 rate_warned = True
-            now = time.time()
+            now = time.monotonic()
             total_time = now - frame_time
             logging.info(
                 "%.2f fps T=%.3f dt=%.3f",

@@ -10,11 +10,13 @@ from camera.src.abstract_camera import AbstractCamera
 from camera.src.arducam import Arducam
 from camera.src.oakd import OakD
 from camera.src.sim import SimCamera
+from camera.src.sitl import SITL_CAMERA_PORT, SitlCamera
 
 CAMERA_TYPES: dict[str, Callable[[], AbstractCamera]] = {
     "sim": SimCamera,
     "oakd": OakD,
     "arducam": Arducam,
+    "sitl_plus": SitlCamera,
 }
 
 
@@ -34,6 +36,7 @@ class CameraNode(Node):
 
         self._topic = topic
         self.declare_parameter("camera_type", default_camera_type)
+        self.declare_parameter("camera_port", SITL_CAMERA_PORT)
         camera_type = self.get_parameter("camera_type").get_parameter_value().string_value
         camera_factory = CAMERA_TYPES.get(camera_type)
         if camera_factory is None:
@@ -43,11 +46,13 @@ class CameraNode(Node):
             )
             camera_factory = SimCamera
 
-        self._camera: AbstractCamera = camera_factory()
+        self._camera: AbstractCamera
+        if camera_factory is SitlCamera:
+            self._camera = SitlCamera(self.get_parameter("camera_port").value)
+        else:
+            self._camera = camera_factory()
         if not self._camera.initialize_camera():
-            self.get_logger().error(
-                f"Failed to initialize {type(self._camera).__name__}; publishing black frames."
-            )
+            self.get_logger().error(f"Failed to initialize {type(self._camera).__name__}.")
 
         self._publisher = self.create_publisher(Image, self._topic, 10)
         self._frame_id = 0
@@ -60,6 +65,8 @@ class CameraNode(Node):
 
     def _publish_frame(self) -> None:
         frame = self._camera.capture_frame()
+        if frame is None and isinstance(self._camera, SitlCamera):
+            return
 
         msg = Image()
         msg.header.stamp = self.get_clock().now().to_msg()
@@ -80,6 +87,10 @@ class CameraNode(Node):
         self._publisher.publish(msg)
         self._frame_id += 1
         self.get_logger().debug(f"Published frame {self._frame_id}")
+
+    def destroy_node(self) -> None:
+        self._camera.close_camera()
+        super().destroy_node()
 
 
 def main(args: list[str] | None = None) -> None:

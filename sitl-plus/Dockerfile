@@ -36,18 +36,13 @@ ENV USER=devuser
 ENV HOME=/home/devuser
 ENV LOGNAME=devuser
 
-# Pin to the ArduPilot revision from the working 2026-07-07 run
-# (sim_vehicle.log: AP: ArduCopter V4.8.0-dev (5190fb32)). Unpinned clone
-# drifts on every cache-busting rebuild.
-# Clone without --recurse-submodules so submodule SHAs match ARDUPILOT_REF,
-# not whatever master has at clone time.
-ARG ARDUPILOT_REF=5190fb3244d5c16cb197f91f8aedf752ff68fbdb
-RUN git clone https://github.com/ArduPilot/ardupilot.git ardupilot && \
-      cd ardupilot && \
-      git checkout "${ARDUPILOT_REF}" && \
-      git submodule update --init --recursive && \
-      git log -1 --format='ArduPilot %H (%ci) %s' | tee /app/ardupilot_version.txt && \
-      Tools/environment_install/install-prereqs-ubuntu.sh -y;
+# Keep the same release as the 3DS SITL image.
+ARG ARDUPILOT_REF=Copter-4.7.2
+RUN git clone --depth 1 --branch "${ARDUPILOT_REF}" --recurse-submodules \
+    --shallow-submodules https://github.com/ArduPilot/ardupilot.git ardupilot && \
+    cd ardupilot && \
+    git log -1 --format='ArduPilot %H (%ci) %s' > /app/ardupilot_version.txt && \
+    Tools/environment_install/install-prereqs-ubuntu.sh -y
 
 WORKDIR /app/src/ardupilot
 RUN bash -lc 'source /home/devuser/venv-ardupilot/bin/activate && \
@@ -56,15 +51,16 @@ RUN bash -lc 'source /home/devuser/venv-ardupilot/bin/activate && \
 
 WORKDIR /app
 
-EXPOSE 5761/tcp
+EXPOSE 5762/tcp
 
 
 USER root
-COPY . /app/
-RUN chown -R devuser:devuser /app &&\
-    chmod +x /app/docker/entrypoint_rerun.sh
+COPY --chown=devuser:devuser . /app/
+RUN install -d -o devuser -g devuser /app/logs && \
+    chmod +x /app/docker/entrypoint.sh
 
 USER devuser
-RUN uv sync --locked
+# PyBullet publishes an x86-64 Linux wheel for Python 3.11.
+RUN uv sync --python 3.11 --locked --group viewer
 
-ENTRYPOINT ["/app/docker/entrypoint_rerun.sh"]
+ENTRYPOINT ["/app/docker/entrypoint.sh"]

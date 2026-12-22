@@ -1,111 +1,92 @@
-# sitl-plus
+# SITL Plus
 
-A software-in-the-loop simulation environment using PyBullet for physics, ArduPilot SITL for flight control, and Rerun visualization.
+SITL Plus runs a PyBullet world and ArduCopter 4.7.2 in one Docker container.
 
-![sitl-plus Rerun demo](gifs/Adobe%20Express%20-%202026-07-07%2000-23-54.gif)
+![SITL Plus Rerun demo](gifs/Adobe%20Express%20-%202026-07-07%2000-23-54.gif)
 
-## Architecture
+## Start and stop
 
-The simulation is split across processes:
+From the monorepo, run the simulator with WARG CLI. The first run builds the
+image. MAVLink is available on TCP `5762` once ArduCopter starts.
 
-| Process | Where it runs | What it does |
-|---|---|---|
-| PyBullet sim (`main.py`) | Docker container | Physics engine, camera & range-finder simulation, Rerun logging |
-| ArduPilot SITL (`sim_vehicle.py`) | Docker container | Flight controller, MAVLink on TCP port 5761 |
-| Rerun Viewer (`warg run sitl-plus rerun`) | Host | Displays logged sensor data and drone pose |
-| `rerun_airside.py` | Host | Drives the mission via MAVLink |
-
-Sensor data is simulated in the container and logged to Rerun over gRPC via `host.docker.internal`. UDP ports are still used internally:
-
-- Camera frames: ports **6000** (downward) and **6002** (forward)
-- Range finder: port **6004**
-- Telemetry (position/attitude): port **4000**
-
-## How it works
-
-sitl-plus replaces ArduPilot’s built-in physics with a PyBullet world, then feeds ArduPilot IMU/pose over the [JSON SITL model](https://ardupilot.org/dev/docs/sitl-with-JSON.html) interface while streaming sensors to Rerun (and optionally to host-side airside consumers).
-
-### Control loop (PyBullet ↔ ArduPilot)
-
-1. ArduPilot SITL runs with `--model JSON:127.0.0.1` and talks to `main.py` on **UDP 9002**.
-2. Each tick, SITL sends motor **PWM**. `main.py` applies thrust/torque to the Iris URDF in PyBullet, steps the physics (`SIM_RATE_HZ`, default **800**), and replies with gyro, accel, position, Euler angles, and velocity.
-3. Vectors/quaternions are converted from PyBullet’s frame into ArduPilot’s NED-style frame before being packed into the JSON reply (`vector_to_AP` / `quaternion_to_AP` in `src/main.py`).
-4. The FC runs as normal ArduCopter; `rerun_airside.py` on the host connects over **TCP 5761** (MAVLink) to upload missions / command the vehicle. Compose also publishes **14550** for GCS tools (e.g. Mission Planner).
-
-The container entrypoint starts PyBullet first, waits briefly, then launches `sim_vehicle.py` so the JSON socket is ready.
-
-### Sensors
-
-| Sensor | Implementation | Output |
-|---|---|---|
-| Cameras (`6000` down, `6002` forward) | `p.getCameraImage` on the Iris body (224×224, FOV 60°) | JPEG RGB + PNG depth over UDP; Rerun `EncodedImage` / `DepthImage` |
-| Range finder (`6004`) | PyBullet ray cast along body axis | Distance (`float`) over UDP; Rerun time series |
-| Drone pose | Base link pose each physics step | Rerun `Transform3D` on entity `drone` |
-
-Depth is stored in centimetres (`uint16`) and logged with `meter=100` so Rerun displays metres. UDP packets to `SENSOR_HOST` (compose default: `host.docker.internal`) carry a header of RGB length, depth length, far, and near, then the encoded payloads—so airside / `rerun_airside.py` can decode the same frames the viewer shows.
-
-Camera threads and the physics loop run concurrently; scene props (plane, barrels, hoop, etc.) are spawned in `main.py` for visual/ranging targets.
-
-### Configuring sensors
-Cameras and range finders are defined in `src/sensor_ports.yaml`. This file is mounted into the container as a volume, so you can add or edit sensors and just restart the container (`warg run sitl-plus run`) without rebuilding the image.
-
-### Visualization (Rerun)
-
-- App id: `sitl-plus` (`rr.init` in `main.py`)
-- Transport: gRPC to `rerun+http://host.docker.internal:9876/proxy` (viewer on the **host**, `warg run sitl-plus rerun`)
-- Entities: `{port}_rgb_image`, `{port}_depth_map`, range streams, and the `drone` transform
-
-If a saved viewport layout gets stuck, reset the blueprint in the viewer or run `warg run sitl-plus rerun -- reset` on the host.
-
-### Why Docker + host split
-
-ArduPilot and the PyBullet model stay in Linux (image build clones ArduPilot and runs `install-prereqs-ubuntu.sh` + `waf` for the SITL board). The Rerun viewer and mission script stay on the host so you get a native GUI and can point UDP/MAVLink at Windows or WSL without nesting displays in the container.
-
-## Build
-
-Build the image once:
-
-```bash
-warg run sitl-plus setup
-```
-
-## Run
-
-terminal 1 — start the Rerun viewer (host):
-```bash
-warg run sitl-plus rerun
-```
-
-terminal 2 — start the container (headless PyBullet + ArduPilot SITL):
 ```bash
 warg run sitl-plus run
 ```
 
-terminal 3 — mission controller (host):
-```bash
-warg run sitl-plus rerun_airside
-```
-
-Stop the container:
+Press Ctrl+C to stop the foreground run, or bring it down from another terminal.
 
 ```bash
 warg run sitl-plus compose-down
 ```
 
-## Local SITL (no Docker)
+## Connect airside or 3DS
 
-Follow the ArduPilot [Linux build guide](https://ardupilot.org/dev/docs/building-setup-linux.html#building-setup-linux). Once set up, run this from the `ardupilot` directory in WSL:
+Select `camera_type=sitl_plus` to publish simulated RGB frames on
+`camera/image_raw`. Either stack can connect to SITL Plus on the same host with
+its existing MAVLink port.
 
 ```bash
-python3 ./Tools/autotest/sim_vehicle.py -N -v ArduCopter -f quad \
-  --model JSON:<YOUR_IPV4_ADDR> --console --map \
-  --out tcpin:0.0.0.0:5761
+CAMERA_TYPE=sitl_plus warg run airside sitl -- --build
+# Or use the 3DS stack
+CAMERA_TYPE=sitl_plus warg run 3ds sitl -- --build
 ```
 
-Replace `<YOUR_IPV4_ADDR>` with your WSL host's IPv4 address. Also set `SENSOR_HOST` to `127.0.0.1` in your environment when running `rerun_airside` locally.
+In PowerShell, set `$env:CAMERA_TYPE = "sitl_plus"` before running the chosen
+WARG command. The camera receiver listens on TCP `6000` by default. Set
+`CAMERA_PORT=6002` to use the forward camera. When airside runs on another
+machine, set `SENSOR_HOST` on the simulator to that machine's address and
+`SITL_HOST` on airside to the simulator's address.
 
-## Logs
+| Data | Endpoint |
+| --- | --- |
+| MAVLink for airside or 3DS | Inbound TCP `5762` on the simulator |
+| Ground control station MAVLink | Outbound UDP `14550` to the Docker host |
+| Downward and forward cameras | Outbound TCP `6000` and `6002` to `SENSOR_HOST` |
+| Downward range finder | Outbound UDP `6004` to `SENSOR_HOST` |
+| Pose telemetry | Outbound UDP `4000` to `SENSOR_HOST` |
 
-Container logs are written to `./logs/` (mounted into the container):
-- `logs/pybullet.log` — PyBullet / `main.py` output
-- `logs/sim_vehicle.log` — ArduPilot SITL / MAVProxy output
+`SENSOR_HOST` defaults to `host.docker.internal`. Camera frames carry two
+big-endian 32-bit payload lengths, followed by JPEG RGB and optional 16-bit PNG
+depth in centimetres. Camera and range finder settings come from
+`src/sensor_ports.yaml`. Restart the container after editing that file.
+
+## Optional visualization and example mission
+
+To enable visualization, start the Rerun viewer on the host.
+
+```bash
+warg run sitl-plus rerun
+```
+
+Then set `RERUN_URL` for the simulator.
+
+```bash
+RERUN_URL=rerun+http://host.docker.internal:9876/proxy warg run sitl-plus run
+```
+
+In PowerShell, set `$env:RERUN_URL = "rerun+http://host.docker.internal:9876/proxy"`
+before running the simulator. The viewer uses its own dependencies.
+
+To fly the sample mission with a standalone MAVLink client, run the example
+against the simulator with the airside and 3DS stacks stopped.
+
+```bash
+warg run sitl-plus rerun_airside
+```
+
+## Physics and logs
+
+The entrypoint waits for PyBullet to load the scene and bind UDP `9002`
+before starting ArduCopter. ArduCopter sends motor PWM over the
+[JSON SITL interface](https://ardupilot.org/dev/docs/sitl-with-JSON.html).
+The physics loop steps the Iris model, replies with IMU and pose, and samples
+the cameras and range finder at their configured rates.
+
+Follow both processes from another terminal.
+
+```bash
+warg run sitl-plus logs
+```
+
+The container also writes `pybullet.log` and `sim_vehicle.log` to its Compose
+logs volume.
