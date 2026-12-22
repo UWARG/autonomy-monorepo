@@ -1,0 +1,19 @@
+services:
+  sitl-plus:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    init: true
+    ports:
+      - "5762:5762"
+    environment:
+      SENSOR_HOST: ${SENSOR_HOST:-host.docker.internal}
+      RERUN_URL: ${RERUN_URL:-}
+    volumes:
+      - logs:/app/logs
+      - ./src/sensor_ports.yaml:/app/src/sensor_ports.yaml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  logs:

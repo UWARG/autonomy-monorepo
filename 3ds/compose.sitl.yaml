@@ -17,6 +17,8 @@ services:
     environment:
       ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
       FCU_URL: tcp://${SITL_HOST:-127.0.0.1}:5762
+      CAMERA_TYPE: ${CAMERA_TYPE:-sim}
+      CAMERA_PORT: ${CAMERA_PORT:-6000}
       ROS_LOG_DIR: /ros_ws/log/ros
     volumes:
       - ./src:/ros_ws/src

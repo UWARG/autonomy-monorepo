@@ -7,6 +7,7 @@ depends_on = ["utils", "camera", "gnc"]
 setup = "docker compose build"
 build = "docker compose build"
 run = "docker compose up"
+sitl = "docker compose -f compose.sitl.yaml up"
 compose-up = "docker compose up -d"
 compose-down = "docker compose down"
 logs = "docker compose logs -f"

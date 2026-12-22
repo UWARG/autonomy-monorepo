@@ -17,6 +17,7 @@ from sensor_msgs.msg import Image
 from camera.src.abstract_camera import AbstractCamera
 from camera.src.frame import CameraFrame
 from camera.src.sim import SimCamera
+from camera.src.sitl import SITL_CAMERA_PORT, SitlCamera
 
 
 def _coordinate_record(msg: CoordinateMsg) -> dict[str, float]:
@@ -79,8 +80,15 @@ class CameraNode(Node):
     def __init__(self) -> None:
         super().__init__("camera_node")
 
-        self._camera: AbstractCamera = SimCamera()
-        self._camera.initialize_camera()
+        camera_type = self.declare_parameter("camera_type", "sim").value
+        camera_port = self.declare_parameter("camera_port", SITL_CAMERA_PORT).value
+        self._camera: AbstractCamera
+        if camera_type == "sitl_plus":
+            self._camera = SitlCamera(camera_port)
+        else:
+            self._camera = SimCamera()
+        if not self._camera.initialize_camera():
+            self.get_logger().error(f"Failed to initialize {type(self._camera).__name__}.")
         self._latest_frame: CameraFrame | None = None
 
         data_dir = Path(os.environ.get("PHOTO_DATA_DIR", self.DEFAULT_DATA_DIR))
@@ -105,6 +113,8 @@ class CameraNode(Node):
 
     def _publish_frame(self) -> None:
         frame = self._camera.capture_frame()
+        if frame is None and isinstance(self._camera, SitlCamera):
+            return
 
         msg = Image()
         msg.header.stamp = self.get_clock().now().to_msg()
@@ -156,6 +166,10 @@ class CameraNode(Node):
         response.message = "captured"
         self.get_logger().info(f"Captured '{photo_file}'")
         return response
+
+    def destroy_node(self) -> None:
+        self._camera.close_camera()
+        super().destroy_node()
 
 
 def main(args: list[str] | None = None) -> None:
