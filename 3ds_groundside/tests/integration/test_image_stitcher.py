@@ -451,14 +451,27 @@ def test_separate_areas_stay_separate_then_merge(ground, matcher, camera):
     middle = first_row[2:-2]
 
     stitcher = ImageStitcher(matcher=matcher, camera=camera)
-    for photo in west_end + east_end:
+    for photo in west_end[:1] + east_end[:1]:
+        stitcher.add(photo.message)
+    # The first photos are held, so none is on the map yet.
+    assert stitcher.photo_clusters() == {}
+    for photo in west_end[1:] + east_end[1:]:
         stitcher.add(photo.message)
     assert stitcher.cluster_count == 2
     stitcher.render()
+    clusters = stitcher.photo_clusters()
+
+    def cluster_ids(end):
+        return {clusters[(p.message.drone_id, p.message.image_id)] for p in end}
+
+    assert len(cluster_ids(west_end)) == 1
+    assert cluster_ids(west_end) != cluster_ids(east_end)
 
     for photo in middle:
         stitcher.add(photo.message)
     assert stitcher.cluster_count == 1
+    assert len(set(stitcher.photo_clusters().values())) == 1
+    assert len(stitcher.photo_clusters()) == len(first_row)
     _, relative = placement_errors(stitcher, first_row, ground)
     assert relative < 0.1
 

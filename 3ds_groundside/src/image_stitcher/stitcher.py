@@ -14,6 +14,7 @@ import logging
 import math
 import threading
 from collections import deque
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -172,6 +173,9 @@ class ImageStitcher:
         # (lat, lon) median of those that later photos are checked against.
         self._first: list[ImageMessage] = []
         self._anchor: tuple[float, float] | None = None
+        # Held while checking and placing, since place_held_photos may be
+        # called from another thread than the one adding photos.
+        self._place_lock = threading.RLock()
         self._next_cluster = 0
         # Cluster -> anchored fit (or None). Cleared whenever photos are
         # added or clusters merge.
@@ -196,6 +200,23 @@ class ImageStitcher:
         """
         return list(self._rejections)
 
+    def photo_clusters(self) -> dict[tuple[str, str], int]:
+        """
+        Which cluster each placed photo is in, keyed by (drone_id, image_id).
+        Photos with the same number are joined on one piece of the map.
+
+        Held first photos aren't listed until they're placed. Read-only and
+        safe to call while `run` stitches on another thread, but a photo
+        that merges two clusters relabels them one at a time, so a read
+        during a merge can show some photos under the old number.
+        """
+        # Copy first: `run` may append while this reads.
+        photos = list(self._photos)
+        return {
+            (photo.message.drone_id, photo.message.image_id): photo.cluster
+            for photo in photos
+        }
+
     @property
     def reference(self) -> tuple[float, float] | None:
         """
@@ -210,16 +231,41 @@ class ImageStitcher:
         placed together once the last of them arrives, or when the map is
         drawn. They return True; any later rejected show in `rejections`.
         """
-        reason = self._rejection_reason(message)
-        if reason is not None:
-            self._reject(message, reason)
-            return False
-        if self._reference is not None:
-            return self._place_safely(message)
-        self._first.append(message)
-        if len(self._first) >= self._config.first_photos:
-            self._place_first()
+        # Checked under the lock too: placing the held photos sets the position
+        # that later photos' GPS is checked against.
+        with self._place_lock:
+            reason = self._rejection_reason(message)
+            if reason is not None:
+                self._reject(message, reason)
+                return False
+            if self._reference is not None:
+                return self._place_safely(message)
+            self._first.append(message)
+            if len(self._first) >= self._config.first_photos:
+                self._place_first()
         return True
+
+    def place_held_photos(
+        self, waiting_for: Collection[tuple[str, str]] | None = None
+    ) -> None:
+        """
+        Places the held first photos without waiting for the rest of them,
+        for when no more are coming. Safe to call from any thread.
+
+        With `waiting_for`, (drone_id, image_id) pairs, it does nothing
+        unless all of those are held: any other is still on its way here, and
+        judging GPS glitches is better with it. It also returns at once if
+        another thread is adding a photo, so a slow or stuck photo can't
+        block the caller; call it again later.
+        """
+        if not self._place_lock.acquire(blocking=waiting_for is None):
+            return
+        try:
+            held = {(message.drone_id, message.image_id) for message in self._first}
+            if held and (waiting_for is None or held.issuperset(waiting_for)):
+                self._place_first()
+        finally:
+            self._place_lock.release()
 
     def _place_first(self) -> None:
         """
@@ -354,7 +400,8 @@ class ImageStitcher:
                 if self._save_logging_errors(output_dir):
                     saved_count = self.image_count
 
-        self._place_held_photos()
+        # Fewer than `first_photos` may have arrived: place what there is.
+        self.place_held_photos()
         # Skip the final save if the last periodic one already has every photo.
         if output_dir is not None and self.image_count > saved_count:
             self._save_logging_errors(output_dir)
@@ -371,11 +418,6 @@ class ImageStitcher:
             self._rejections.append((drone_id, image_id, "error (see log)"))
             return False
 
-    def _place_held_photos(self) -> None:
-        # Fewer than `first_photos` arrived: place what there is.
-        if self._first:
-            self._place_first()
-
     def _save_logging_errors(self, output_dir: Path) -> bool:
         # A failed save (full disk, map too large) is logged and the
         # stitcher keeps going; the next save tries again.
@@ -390,7 +432,7 @@ class ImageStitcher:
         """
         Draws every photo onto one north-up map.
         """
-        self._place_held_photos()
+        self.place_held_photos()
         if not self._photos:
             raise ValueError("no photos have been added")
         self.refine()
@@ -442,7 +484,7 @@ class ImageStitcher:
         messages hold the undistorted images the transforms apply to. Not
         keyed by image_id, since two drones can use the same names.
         """
-        self._place_held_photos()
+        self.place_held_photos()
         return [(photo.message, self._image_to_local(photo)) for photo in self._photos]
 
     def _rejection_reason(self, message: ImageMessage) -> str | None:

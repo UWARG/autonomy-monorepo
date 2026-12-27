@@ -45,6 +45,9 @@ stitcher.save(Path("map.png"))  # map.png + map.json (GPS corners, m/px)
   after maps already in the folder so none are overwritten.
 - Photos that can't be used are skipped and listed in `stitcher.rejections`
   as `(drone_id, image_id, reason)`.
+- `stitcher.photo_clusters()` maps each placed photo's `(drone_id, image_id)`
+  to its cluster: photos with the same number are joined on one piece of the
+  map. The survey executive uses it to count only photos that were joined.
 - `files.load_photo_run(run_dir)` reads a photo run saved by the 3ds airside
   camera node. That node doesn't log roll, pitch or yaw yet, so until it adds
   an `attitude` entry those photos are rejected.
@@ -68,9 +71,10 @@ For each new photo:
    (`quality.py`) or the wrong size for the calibration are rejected. The
    rest are undistorted with `camera_info.yaml` (`camera.py`), which also
    gives the ground resolution at each altitude. The first 3 photos are held
-   until all 3 arrive (or the map is drawn), and any far from their median
-   GPS is rejected, so one bad first fix can't push the good photos out of
-   range. Two bad fixes among the first 3 still can.
+   until all 3 arrive (or the map is drawn, or `place_held_photos()` is
+   called because no more are coming), and any far from their median GPS is
+   rejected, so one bad first fix can't push the good photos out of range.
+   Two bad fixes among the first 3 still can.
 2. **Match.** GPS picks nearby placed photos and
    [XFeat](https://github.com/verlab/accelerated_features) finds the same
    ground points in them. XFeat is not rotation invariant, so photos are
