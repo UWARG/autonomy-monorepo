@@ -13,7 +13,7 @@ import concurrent.futures
 import logging
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Protocol
 
@@ -66,6 +66,7 @@ class BenchReason(Enum):
     LOST_LINK = "lost link"  # no state update for dropout_after_s
     STALLED = "stalled"  # on our task but not getting closer to it
     NO_ACK = "no ack"  # never reported the task within ack_deadline_s
+    BUSY = "busy"  # on someone else's command for too long
 
 
 class DroneManagerLike(Protocol):
@@ -74,6 +75,8 @@ class DroneManagerLike(Protocol):
     """
 
     def get_all_drones(self) -> dict[str, DroneState]: ...
+
+    def get_available_drones(self) -> list[DroneState]: ...
 
     def send_location_command_sync(
         self, drone_id: str, task_id: str, target: Coordinate, yaw: float
@@ -127,21 +130,32 @@ class RouteDispatcher:
     could put two in one place. A held Mission doesn't keep the round open
     (``is_done``); if it is never flown it leaves a gap for the reshoot.
 
-    A benched drone rejoins only on a fresh report of ARRIVED or IDLE, since
-    a drone that is still MOVING is on a leg we can't account for. A
-    quarantined (not dropped) drone must also report a state or task other
-    than the one it was benched on, so a drone stuck IDLE stays out. ARRIVED
-    on the held Mission finishes it; otherwise the held Mission is resent,
-    unless the drone stalled on it (it would likely stall again and hold
-    the round open in a loop) or a later round was loaded while it was
-    held (that round's reshoot may already send another drone to the same
-    setpoint). Then the held Mission is dropped and left as a gap. A
-    rejoined drone gets only Missions still in the pool.
+    A drone gets a new Mission only while the manager lists it in
+    ``get_available_drones``: it can still report IDLE while an earlier
+    command, maybe not ours, is on its way. So that it can't hold the round
+    open, a drone with Missions queued is benched too once it has been busy
+    like that for ``ack_deadline_s``, or for ``stall_after_s`` while it is
+    MOVING on a task that isn't ours.
+
+    A benched drone rejoins on a fresh report of ARRIVED on its held
+    Mission, which finishes it. Otherwise it must be available and freshly
+    report ARRIVED or IDLE, since a drone that is still MOVING is on a leg
+    we can't account for. A "stalled" or "no ack" drone must also report a
+    state or task other than the one it was benched on, so a drone stuck
+    IDLE stays out. The held Mission is then resent, unless the drone
+    stalled on it (it would likely stall again and hold the round open in a
+    loop) or a later round was loaded while it was held (that round's
+    reshoot may already send another drone to the same setpoint). Then the
+    held Mission is dropped and left as a gap. A rejoined drone gets only
+    Missions still in the pool.
 
     A drone counts as reporting on a tick where it is connected and its
     ``last_update_timestamp`` has changed since the last tick. Only the
     change is used, never the value, so a skewed manager clock can't keep a
     dead drone alive; ``clock`` should be monotonic.
+
+    ``cancelled`` is checked before each drone, so an abort requested while
+    one send blocks stops the sends after it.
     Not thread-safe: call every method from the one thread that runs ``tick``.
     """
 
@@ -154,6 +168,7 @@ class RouteDispatcher:
         stall_after_s: float = DEFAULT_STALL_AFTER_S,
         stall_progress_m: float = DEFAULT_STALL_PROGRESS_M,
         ack_deadline_s: float = DEFAULT_ACK_DEADLINE_S,
+        cancelled: Callable[[], bool] = lambda: False,
     ) -> None:
         # isfinite too: NaN fails every comparison, so it would never time out.
         for name, value in (
@@ -170,6 +185,7 @@ class RouteDispatcher:
         self._ack_deadline_s = ack_deadline_s
         self._manager = manager
         self._clock = clock
+        self._cancelled = cancelled
         self._ack_timeout_s = ack_timeout_s
         self._dropout_after_s = dropout_after_s
         self._queues: dict[str, list[Mission]] = {}
@@ -183,6 +199,9 @@ class RouteDispatcher:
         self._benched: dict[str, BenchReason] = {}
         # What each quarantined drone reported when benched.
         self._benched_report: dict[str, tuple[MissionState, str | None]] = {}
+        # Since when each drone with work queued has been busy with someone
+        # else's command.
+        self._busy_since: dict[str, float] = {}
         # Unassigned runs of Missions, each still in planned order.
         self._pool: list[list[Mission]] = []
 
@@ -223,16 +242,25 @@ class RouteDispatcher:
         """
 
         now = self._clock()
-        states = self._manager.get_all_drones()
+        states = {
+            drone_id: _with_our_mission_state(state)
+            for drone_id, state in self._manager.get_all_drones().items()
+        }
+        # Read after the states, so a command sent in between still shows.
+        available = {drone.drone_id for drone in self._manager.get_available_drones()}
         finished: list[tuple[str, str]] = []
         for drone_id in self._queues:
+            if self._cancelled():
+                break
             state = states.get(drone_id)
             reported = self._new_report(drone_id, state)
             if reported:
                 self._seen_at[drone_id] = now
             if drone_id in self._benched:
                 # A report implies a connected state.
-                if reported and self._may_rejoin(drone_id, state):
+                if reported and self._may_rejoin(
+                    drone_id, state, drone_id in available
+                ):
                     done = self._rejoin(drone_id, state)
                     if done is not None:
                         finished.append((drone_id, done))
@@ -241,10 +269,12 @@ class RouteDispatcher:
         self._reassign(states)
 
         for drone_id in self._queues:
+            if self._cancelled():
+                break
             state = states.get(drone_id)
             if drone_id in self._benched or state is None or not state.connected:
                 continue
-            done = self._step(drone_id, state)
+            done = self._step(drone_id, state, drone_id in available)
             if done is not None:
                 finished.append((drone_id, done))
         self._completed.extend(finished)
@@ -360,20 +390,29 @@ class RouteDispatcher:
             len(queued),
         )
         self._benched[drone_id] = reason
+        self._busy_since.pop(drone_id, None)
         if state is not None:
             self._benched_report[drone_id] = (state.mission_state, state.active_task_id)
         self._queues[drone_id] = []
         if queued:
             self._pool.append(queued)
 
-    def _may_rejoin(self, drone_id: str, state: DroneState) -> bool:
+    def _may_rejoin(self, drone_id: str, state: DroneState, available: bool) -> bool:
         """
-        True if a benched drone is free and, if quarantined, reporting
-        something new: a drone sitting IDLE on a command it ignores would
-        otherwise rejoin, fail again and hold the round open for ever.
+        True if a benched drone arrived on its held Mission, or is available
+        and, if quarantined, reporting something new: a drone sitting IDLE on
+        a command it ignores would otherwise rejoin, fail again and hold the
+        round open for ever.
         """
 
-        if state.mission_state not in _FREE:
+        held = self.in_flight(drone_id)
+        if (
+            held is not None
+            and state.mission_state is MissionState.ARRIVED
+            and state.active_task_id == held.task_id
+        ):
+            return True  # flown: nothing is sent for it, so it needn't be available
+        if not available or state.mission_state not in _FREE:
             return False
         before = self._benched_report.get(drone_id)
         return before is None or before != (state.mission_state, state.active_task_id)
@@ -455,9 +494,10 @@ class RouteDispatcher:
             return flight.mission.target
         return state.position
 
-    def _step(self, drone_id: str, state: DroneState) -> str | None:
+    def _step(self, drone_id: str, state: DroneState, available: bool) -> str | None:
         """
         Advances one drone. Returns the task ID it finished, if any.
+        ``available`` says whether the manager lists it as free for a command.
         """
 
         now = self._clock()
@@ -499,7 +539,18 @@ class RouteDispatcher:
 
         queue = self._queues[drone_id]
         # Send right after a finish too: the drone is ARRIVED on that task.
-        if queue and state.mission_state in _FREE:
+        moving = state.mission_state not in _FREE
+        if queue and (moving or not available):
+            # Flying someone else's task, or about to: an earlier command is
+            # still on its way to it.
+            since = self._busy_since.setdefault(drone_id, now)
+            limit_s = self._stall_after_s if moving else self._ack_deadline_s
+            if now - since >= limit_s:
+                # No report is passed on, so it may rejoin once available.
+                self._bench(drone_id, BenchReason.BUSY)
+            return finished
+        self._busy_since.pop(drone_id, None)
+        if queue:
             # In flight from now on, even if this send fails: the resend
             # above takes over.
             mission = queue.pop(0)
@@ -539,6 +590,17 @@ class RouteDispatcher:
             return
         if not sent:
             logger.warning("could not send %s to %s", mission.task_id, drone_id)
+
+
+def _with_our_mission_state(state: DroneState) -> DroneState:
+    """
+    The same state with this module's ``MissionState``. A manager imported as
+    ``groundside_manager`` (as the task scheduler does) instead of
+    ``src.groundside_manager`` has its own copy of the enum, whose members
+    never equal ours.
+    """
+
+    return replace(state, mission_state=MissionState(state.mission_state.value))
 
 
 def _distance_3d_m(position: Coordinate | None, target: Coordinate) -> float:

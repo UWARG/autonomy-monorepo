@@ -3,7 +3,7 @@ Runs real MockDrones over websockets against a small test groundside, so the
 survey executive can be tested end to end in one process.
 
 The drone state manager (#153) is still a skeleton, so
-``WebsocketDroneManager`` stands in for it with the two methods the executive
+``WebsocketDroneManager`` stands in for it with the methods the executive
 uses. The server and every drone share one background event loop; the test
 thread (or a ``SurveyRunner``) calls the manager from outside it.
 """
@@ -98,6 +98,8 @@ class WebsocketDroneManager:
         self._states: dict[str, DroneState] = {}
         self._connections: dict[str, ServerConnection] = {}
         self._photographed: dict[str, str] = {}  # drone_id -> last task arrived on
+        # drone_id -> task it was sent but hasn't reported back yet
+        self._pending: dict[str, str] = {}
         self._acks: list[tuple[str, str, bool]] = []
 
     @property
@@ -113,6 +115,20 @@ class WebsocketDroneManager:
         with self._lock:
             return {drone_id: replace(s) for drone_id, s in self._states.items()}
 
+    def get_available_drones(self) -> list[DroneState]:
+        """
+        Connected drones that are free and have no command outstanding.
+        """
+
+        with self._lock:
+            return [
+                replace(state)
+                for drone_id, state in self._states.items()
+                if state.connected
+                and state.mission_state in (MissionState.IDLE, MissionState.ARRIVED)
+                and drone_id not in self._pending
+            ]
+
     def send_location_command_sync(
         self, drone_id: str, task_id: str, target: Coordinate, yaw: float
     ) -> bool:
@@ -126,8 +142,9 @@ class WebsocketDroneManager:
             raise RuntimeError("send_location_command_sync would block its own loop")
         with self._lock:
             websocket = self._connections.get(drone_id)
-        if websocket is None:
-            return False
+            if websocket is None:
+                return False
+            self._pending[drone_id] = task_id
         payload = {
             "task_id": task_id,
             "target": {
@@ -176,12 +193,14 @@ class WebsocketDroneManager:
                 if self._connections.get(drone_id) is websocket:
                     del self._connections[drone_id]
                     self._states[drone_id].connected = False
+                    self._pending.pop(drone_id, None)
 
     def _register(
         self, drone_id: str, vehicle_type: str, websocket: ServerConnection
     ) -> None:
         with self._lock:
             self._connections[drone_id] = websocket
+            self._pending.pop(drone_id, None)
             state = self._states.get(drone_id)
             if state is None:
                 self._states[drone_id] = DroneState(
@@ -206,6 +225,8 @@ class WebsocketDroneManager:
         elif message["type"] == MessageType.COMMAND_ACK:
             with self._lock:
                 self._acks.append((drone_id, payload["task_id"], payload["accepted"]))
+                if not payload["accepted"]:
+                    self._clear_pending(drone_id, payload["task_id"])
 
     def _update_state(
         self, drone_id: str, payload: dict[str, Any]
@@ -228,6 +249,7 @@ class WebsocketDroneManager:
             )  # fmt: skip
             state.mission_state = MissionState(payload["mission_state"])
             state.active_task_id = payload["task_id"]
+            self._clear_pending(drone_id, state.active_task_id)
             # The executive's clock is monotonic too.
             state.last_update_timestamp = time.monotonic()
             task_id = state.active_task_id
@@ -238,6 +260,11 @@ class WebsocketDroneManager:
                 return None
             self._photographed[drone_id] = task_id
             return replace(state)
+
+    def _clear_pending(self, drone_id: str, task_id: str | None) -> None:
+        # Call with the lock held.
+        if self._pending.get(drone_id) == task_id:
+            self._pending.pop(drone_id, None)
 
 
 @dataclass

@@ -9,11 +9,13 @@ import concurrent.futures
 import math
 import random
 from collections import Counter
+from dataclasses import replace
 
 import pytest
 from utils.src.coordinates import enu_to_coordinate
 from utils.src.types import Coordinate
 
+import groundside_manager
 from src.drone_task_scheduler.mission import Mission
 from src.groundside_manager.groundside_manager import DroneState, MissionState
 from src.survey_executive.dispatch import (
@@ -1089,7 +1091,12 @@ def test_quarantined_drone_rejoins_when_its_report_changes() -> None:
     fleet.clock.advance(1.0)
     fleet.report("a", MissionState.ARRIVED, "an-operator-setpoint")
     dispatcher.tick()
+    # Our command may still reach it, so the manager doesn't call it free.
+    assert dispatcher.benched() == {"a": BenchReason.NO_ACK}
 
+    fleet.clock.advance(1.0)
+    fleet.turn_down("a")
+    dispatcher.tick()
     assert dispatcher.benched() == {}
     assert fleet.sent[-1] == ("a", "s-r0-a-000")
 
@@ -1108,3 +1115,244 @@ def test_drone_idle_on_our_task_is_quarantined_once_not_in_a_loop() -> None:
     assert dispatcher.benched() == {"a": BenchReason.STALLED}
     assert fleet.sent == [("a", "s-r0-a-000")]
     assert dispatcher.is_done()
+
+
+def test_drone_with_an_earlier_command_outstanding_is_not_sent_to() -> None:
+    fleet = FakeFleet("a")
+    fleet.pending["a"] = "someone-elses-task"  # sent, but it still reports IDLE
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1)})
+    dispatcher.tick()
+    assert fleet.sent == []
+
+    fleet.report("a", MissionState.MOVING, "someone-elses-task")
+    dispatcher.tick()
+    assert fleet.sent == []
+
+    fleet.report("a", MissionState.ARRIVED, "someone-elses-task")
+    dispatcher.tick()
+    assert fleet.sent == [("a", "s-r0-a-000")]
+
+
+def test_drone_that_stays_unavailable_is_benched_until_it_is_free() -> None:
+    fleet = FakeFleet("a", "b")
+    fleet.pending["a"] = "someone-elses-task"
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 2), "b": []})
+    dispatcher.tick()
+    fleet.clock.advance(DEADLINE_S - 0.5)
+    dispatcher.tick()
+    assert dispatcher.benched() == {}
+
+    fleet.clock.advance(0.5)
+    dispatcher.tick()
+    assert dispatcher.benched() == {"a": BenchReason.BUSY}
+    assert dispatcher.quarantined() == {"a"}
+    assert dispatcher.in_flight("a") is None
+    for _ in range(2):
+        fleet.clock.advance(1.0)
+        dispatcher.tick()
+        fleet.fly("b", dispatcher.in_flight("b").task_id)
+    fleet.clock.advance(1.0)
+    dispatcher.tick()
+    assert fleet.sent == [("b", "s-r0-a-000"), ("b", "s-r0-a-001")]
+    assert dispatcher.is_done()
+
+    fleet.turn_down("a")
+    fleet.clock.advance(1.0)
+    dispatcher.tick()
+    assert dispatcher.benched() == {}
+
+
+def test_dropped_drone_with_another_command_outstanding_does_not_rejoin() -> None:
+    fleet = FakeFleet("a")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1)})
+    dispatcher.tick()
+    fleet.kill("a")
+    fleet.clock.advance(DROPOUT_S)
+    dispatcher.tick()
+
+    fleet.revive("a")
+    fleet.pending["a"] = "someone-elses-task"
+    fleet.clock.advance(1.0)
+    dispatcher.tick()
+    assert dispatcher.dropped() == {"a"}
+    assert len(fleet.sent) == 1
+
+    fleet.report("a", MissionState.ARRIVED, "someone-elses-task")
+    fleet.clock.advance(1.0)
+    dispatcher.tick()
+    assert dispatcher.benched() == {}
+    assert fleet.sent[1:] == [("a", "s-r0-a-000")]
+
+
+class OtherImportFleet(FakeFleet):
+    """
+    Reports states the way a manager imported as ``groundside_manager``
+    does, with that copy's ``MissionState`` instead of ``src``'s.
+    """
+
+    def get_all_drones(self) -> dict[str, DroneState]:
+        return {
+            drone_id: replace(
+                state,
+                mission_state=groundside_manager.MissionState(state.mission_state.value),
+            )
+            for drone_id, state in super().get_all_drones().items()
+        }
+
+
+def test_mission_states_from_the_other_import_path_are_recognised() -> None:
+    assert groundside_manager.MissionState.IDLE != MissionState.IDLE
+    fleet = OtherImportFleet("a")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 2)})
+
+    dispatcher.tick()
+    fleet.fly("a", "s-r0-a-000")
+    dispatcher.tick()
+    fleet.fly("a", "s-r0-a-001")
+    dispatcher.tick()
+
+    assert [task_id for _, task_id in dispatcher.completed()] == [
+        "s-r0-a-000",
+        "s-r0-a-001",
+    ]
+
+
+def test_cancelling_during_a_send_stops_the_sends_after_it() -> None:
+    fleet = FakeFleet("a", "b")
+    dispatcher = RouteDispatcher(
+        fleet, fleet.clock, cancelled=lambda: len(fleet.sent) > 0
+    )
+    dispatcher.load({"a": route("a", 1), "b": route("b", 1)})
+
+    dispatcher.tick()
+
+    assert fleet.sent == [("a", "s-r0-a-000")]
+    assert dispatcher.in_flight("b") is None
+
+
+def test_arriving_on_a_held_leg_counts_even_while_unavailable() -> None:
+    fleet = FakeFleet("a")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 2)})
+    dispatcher.tick()
+    fleet.kill("a")
+    fleet.clock.advance(DROPOUT_S)
+    dispatcher.tick()
+
+    fleet.revive("a")
+    fleet.fly("a", "s-r0-a-000")
+    fleet.pending["a"] = "someone-elses-task"
+    fleet.clock.advance(1.0)
+
+    assert dispatcher.tick() == [("a", "s-r0-a-000")]
+    assert dispatcher.benched() == {}
+    assert len(fleet.sent) == 1  # the next leg waits for the other command
+
+
+def test_drone_stuck_moving_on_another_task_hands_its_queue_on() -> None:
+    fleet = FakeFleet("a", "b")
+    fleet.report("a", MissionState.MOVING, "someone-elses-task")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1), "b": []})
+    dispatcher.tick()
+    fleet.clock.advance(STALL_S - 0.5)
+    dispatcher.tick()
+    assert dispatcher.benched() == {}  # it may just be on a long leg
+
+    fleet.clock.advance(0.5)
+    dispatcher.tick()
+    assert dispatcher.benched() == {"a": BenchReason.BUSY}
+    fleet.clock.advance(1.0)
+    dispatcher.tick()
+    assert fleet.sent == [("b", "s-r0-a-000")]
+
+    # Still MOVING, it gets nothing; once it has arrived it is back.
+    dispatcher.load({"a": route("a", 1, round_index=1)})
+    fleet.report("a", MissionState.ARRIVED, "someone-elses-task")
+    fleet.clock.advance(1.0)
+    dispatcher.tick()
+    assert dispatcher.benched() == {}
+
+
+def test_drone_that_takes_the_other_command_gets_the_longer_wait() -> None:
+    fleet = FakeFleet("a")
+    fleet.pending["a"] = "someone-elses-task"
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1)})
+    dispatcher.tick()
+    fleet.clock.advance(DEADLINE_S - 0.5)
+    dispatcher.tick()
+    fleet.report("a", MissionState.MOVING, "someone-elses-task")
+    dispatcher.tick()
+
+    fleet.clock.advance(STALL_S - DEADLINE_S)
+    dispatcher.tick()
+    assert dispatcher.benched() == {}
+    fleet.report("a", MissionState.ARRIVED, "someone-elses-task")
+    dispatcher.tick()
+    assert fleet.sent == [("a", "s-r0-a-000")]
+
+
+def test_drone_hopping_between_other_tasks_is_still_benched() -> None:
+    fleet = FakeFleet("a")
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 1)})
+    for leg in range(4):
+        # The next command is already on its way whenever it arrives.
+        fleet.report("a", MissionState.MOVING, f"other-{leg}")
+        fleet.pending["a"] = f"other-{leg + 1}"
+        dispatcher.tick()
+        fleet.clock.advance(20.0)
+        fleet.report("a", MissionState.ARRIVED, f"other-{leg}")
+        dispatcher.tick()
+        fleet.clock.advance(1.0)
+
+    assert dispatcher.benched() == {"a": BenchReason.BUSY}
+    assert fleet.sent == []
+
+
+def test_busy_time_starts_again_after_the_drone_was_free() -> None:
+    fleet = FakeFleet("a")
+    fleet.pending["a"] = "other-0"
+    dispatcher = make_dispatcher(fleet)
+    dispatcher.load({"a": route("a", 2)})
+    dispatcher.tick()
+    fleet.clock.advance(DEADLINE_S - 1.0)
+    fleet.turn_down("a")
+    dispatcher.tick()  # free again: sends the first leg
+
+    fleet.clock.advance(1.0)
+    fleet.fly("a", "s-r0-a-000")
+    fleet.pending["a"] = "other-1"
+    dispatcher.tick()
+    assert dispatcher.completed() == [("a", "s-r0-a-000")]
+    assert dispatcher.benched() == {}
+
+
+def test_cancelling_during_a_rejoin_stops_the_next_rejoin() -> None:
+    fleet = FakeFleet("a", "b")
+    stop_after = [math.inf]
+    dispatcher = RouteDispatcher(
+        fleet,
+        fleet.clock,
+        dropout_after_s=DROPOUT_S,
+        cancelled=lambda: len(fleet.sent) >= stop_after[0],
+    )
+    dispatcher.load({"a": route("a", 1), "b": route("b", 1)})
+    dispatcher.tick()
+    for drone_id in ("a", "b"):
+        fleet.kill(drone_id)
+    fleet.clock.advance(DROPOUT_S)
+    dispatcher.tick()
+    assert dispatcher.dropped() == {"a", "b"}
+
+    for drone_id in ("a", "b"):
+        fleet.revive(drone_id)
+    fleet.clock.advance(1.0)
+    stop_after[0] = 3
+    dispatcher.tick()
+    assert fleet.sent[2:] == [("a", "s-r0-a-000")]
