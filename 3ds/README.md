@@ -23,7 +23,8 @@ where it took off when told to.
 │   ├── airside_interfaces/   # Custom ROS 2 messages and services
 │   ├── camera/               # camera: image stream + photo capture service
 │   ├── engine/               # manager (behavior-tree mission), heartbeat
-│   └── navigation/           # position_controller
+│   ├── navigation/           # position_controller
+│   └── obstacle_spoofer/     # obstacle_spoofer (SITL only)
 └── warg.toml
 ```
 
@@ -116,6 +117,19 @@ avoidance.
 | `/position_controller/target` | `airside_interfaces/Coordinate` | subscribe | Target `lat`, `lon` and relative `alt` (m) |
 | `/mavros/setpoint_raw/global` | `mavros_msgs/GlobalPositionTarget` | publish | Position-only GUIDED setpoint, relative-altitude frame |
 
+### Obstacle spoofer
+
+Until real perception exists, the `obstacle_spoofer` node (`obstacle_spoofer`
+package) publishes fake obstacles so obstacle avoidance can be tested in SITL.
+Only `compose.sitl.yaml` starts it. Obstacles come from a scenario file and
+are static, constant-velocity or waypoint-loop; see
+`src/obstacle_spoofer/config/default.yaml` for an example around the default
+SITL home.
+
+| Topic | Type | Direction | Purpose |
+|---|---|---|---|
+| `/obstacles` | `airside_interfaces/ObstacleArray` | publish | Each obstacle's `lat`, `lon`, `radius_m` (m) and `east_mps`/`north_mps` (m/s), at `OBSTACLE_RATE_HZ` |
+
 ### Photos
 
 Each camera node start creates `$PHOTO_DATA_DIR/run_<YYYY-MM-DDTHH-MM-SS>/`
@@ -206,6 +220,8 @@ RUN pip install /monorepo/camera
 | `ROS_DOMAIN_ID` | `0` | ROS 2 domain ID for DDS discovery isolation |
 | `PHOTO_DATA_DIR` | `/ros_ws/data/photos` | Directory where the camera node saves captured photos |
 | `FCU_URL` | `serial:///dev/serial0:115200` | MAVROS connection to the ArduPilot FCU. See `compose.sitl.yaml` (external SITL) and `compose.sitl-test.yaml` (automated SITL test). |
+| `OBSTACLE_SCENARIO` | `/ros_ws/src/obstacle_spoofer/config/default.yaml` | Obstacle spoofer scenario file (`compose.sitl.yaml` only) |
+| `OBSTACLE_RATE_HZ` | `1.0` | Obstacle spoofer publish rate (`compose.sitl.yaml` only) |
 
 ### Networking
 

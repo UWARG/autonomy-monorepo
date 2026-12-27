@@ -16,6 +16,33 @@ def validate_camera(camera: CameraSpec) -> None:
         raise ValueError("horizontal_fov_rad must be in (0, pi)")
     if not 0.0 < camera.vertical_fov_rad < math.pi:
         raise ValueError("vertical_fov_rad must be in (0, pi)")
+    if camera.exposure_time_s is not None and not (
+        math.isfinite(camera.exposure_time_s) and camera.exposure_time_s > 0.0
+    ):
+        raise ValueError("exposure_time_s must be finite and positive")
+    if not (math.isfinite(camera.allowed_blur_px) and camera.allowed_blur_px > 0.0):
+        raise ValueError("allowed_blur_px must be finite and positive")
+
+
+def blur_limited_speed(along_track_gsd_m: float, camera: CameraSpec) -> float | None:
+    """Fastest ground speed that keeps motion blur within the allowed limit.
+
+    along_track_gsd_m: Ground sample distance along the direction of travel,
+        in metres per pixel.
+    camera: Camera whose exposure time and allowed blur bound the speed.
+
+    Return: Speed in metres per second at which one exposure smears by at most
+    `camera.allowed_blur_px` pixels, or `None` if the exposure time is unknown.
+    Raises `ValueError` on invalid input.
+    """
+
+    if not (math.isfinite(along_track_gsd_m) and along_track_gsd_m > 0.0):
+        raise ValueError("along_track_gsd_m must be finite and positive")
+    validate_camera(camera)
+    if camera.exposure_time_s is None:
+        return None
+
+    return along_track_gsd_m * camera.allowed_blur_px / camera.exposure_time_s
 
 
 def derive_altitude(camera: CameraSpec, target_gsd_m: float) -> float:

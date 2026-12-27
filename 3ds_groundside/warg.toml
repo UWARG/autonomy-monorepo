@@ -9,6 +9,7 @@ test = "uv run --extra dev pytest"
 "test:unit" = "uv run --extra dev pytest tests/unit"
 "test:integration" = "uv run --extra dev pytest tests/integration"
 lint = "uv run --extra dev ruff check ."
+preflight = "uv run --no-project python -m http.server --bind 127.0.0.1 --directory preflight 8080"
 
 [ci]
 pr = ["lint", "test"]

@@ -4,6 +4,9 @@
 # Usage (from 3ds/):
 #   docker compose -f compose.sitl.yaml up
 #   SITL_HOST=<sitl-machine-ip> docker compose -f compose.sitl.yaml up
+#
+# The obstacle-spoofer service publishes fake obstacles on /obstacles from
+# OBSTACLE_SCENARIO (a path inside the container) at OBSTACLE_RATE_HZ.
 services:
   3ds:
     build:
@@ -20,3 +23,27 @@ services:
       - ./log:/ros_ws/log
       - ..:/monorepo
     command: ros2 launch airside_bringup 3ds.launch.py
+
+  obstacle-spoofer:
+    image: warg/3ds:latest
+    pull_policy: never
+    depends_on:
+      - 3ds
+    network_mode: host
+    environment:
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
+      ROS_LOG_DIR: /ros_ws/log/ros
+    volumes:
+      - ./src:/ros_ws/src
+      - ./log:/ros_ws/log
+      - ..:/monorepo
+    command:
+      - ros2
+      - run
+      - obstacle_spoofer
+      - obstacle_spoofer
+      - --ros-args
+      - -p
+      - scenario_file:=${OBSTACLE_SCENARIO:-/ros_ws/src/obstacle_spoofer/config/default.yaml}
+      - -p
+      - rate_hz:=${OBSTACLE_RATE_HZ:-1.0}

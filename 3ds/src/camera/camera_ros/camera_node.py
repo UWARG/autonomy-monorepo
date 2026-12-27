@@ -11,6 +11,7 @@ from airside_interfaces.msg import Coordinate as CoordinateMsg
 from airside_interfaces.srv import CapturePhoto
 from PIL import Image as PILImage
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 
 from camera.src.abstract_camera import AbstractCamera
@@ -67,8 +68,10 @@ class PhotoLog:
 
 class CameraNode(Node):
     TOPIC = "camera/image_raw"
+    PREFLIGHT_TOPIC = "camera/preflight_image"
     CAPTURE_SERVICE = "camera/capture"
     PUBLISH_HZ = 50.0
+    PREFLIGHT_HZ = 2.0
     WIDTH = 640
     HEIGHT = 480
     DEFAULT_DATA_DIR = "/ros_ws/data/photos"
@@ -84,6 +87,9 @@ class CameraNode(Node):
         self._photo_log = PhotoLog(data_dir, datetime.now())
 
         self._publisher = self.create_publisher(Image, self.TOPIC, 10)
+        self._preflight_publisher = self.create_publisher(
+            Image, self.PREFLIGHT_TOPIC, qos_profile_sensor_data
+        )
         self._frame_id = 0
         self.create_timer(1.0 / self.PUBLISH_HZ, self._publish_frame)
 
@@ -118,6 +124,8 @@ class CameraNode(Node):
             msg.data = frame.rgb.tobytes()
 
         self._publisher.publish(msg)
+        if self._frame_id % int(self.PUBLISH_HZ / self.PREFLIGHT_HZ) == 0:
+            self._preflight_publisher.publish(msg)
         self._frame_id += 1
         self.get_logger().debug(f"Published frame {self._frame_id}")
 

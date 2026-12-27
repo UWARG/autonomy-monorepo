@@ -150,3 +150,10 @@ def test_partition_keeps_long_pass_intact() -> None:
         [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)],
         [(3.0, 0.0)],
     ]
+
+
+def test_invalid_exposure_fails_cleanly():
+    request = replace(scan_request(RECTANGLE), camera=replace(CAMERA, exposure_time_s=0.0)
+    )
+    drones = [DroneSpec("alpha"), DroneSpec("bravo")]
+    assert plan_swarm_orthomosaic(request, drones) == (False, None)
