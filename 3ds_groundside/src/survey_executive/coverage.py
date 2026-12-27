@@ -63,6 +63,14 @@ class CoverageMap:
             self._rejected.add(image_id)
             self._covered = None
 
+    def is_off_area(self, image_id: Hashable) -> bool:
+        """
+        True if the photo's footprint is known and misses the survey area.
+        """
+
+        footprint = self._footprints.get(image_id)
+        return footprint is not None and not footprint.intersects(self._boundary)
+
     def set_clusters(self, clusters: Mapping[Hashable, int] | None) -> None:
         """
         Sets which stitcher cluster each placed photo is in (see

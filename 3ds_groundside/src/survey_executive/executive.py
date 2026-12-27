@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import replace
 
 import numpy as np
@@ -59,6 +60,9 @@ DEFAULT_MAX_SETTLE_S = 60.0
 Rejection = tuple[str, str, str]
 # (drone_id, image_id) -> cluster, the shape of ``ImageStitcher.photo_clusters()``.
 PhotoClusters = Mapping[tuple[str, str], int]
+# Takes the (drone_id, image_id) photos still unprocessed, the shape of
+# ``ImageStitcher.place_held_photos``.
+PlaceHeld = Callable[[AbstractSet[tuple[str, str]]], None]
 
 # Queued photos keep only their metadata: coverage never reads the pixels.
 _NO_PIXELS = np.empty((0, 0, 3), dtype=np.uint8)
@@ -81,6 +85,12 @@ class SurveyExecutive:
     join to the main map are reshot. Without it every accepted photo counts.
     Feeding photos to the stitcher is the caller's job.
 
+    ``stitcher_place_held`` (e.g. ``stitcher.place_held_photos``) tells the
+    stitcher that no more photos are coming this round. It holds its first
+    photos until a third arrives, so without this a survey of one or two
+    photos waits out ``max_settle_s`` and counts none of them. It isn't asked
+    while a photo off the survey area is waiting, unless no reshoot is left.
+
     A flown round settles for at least ``settle_s``. With
     ``stitcher_clusters`` it also waits until the stitcher has placed or
     rejected every named photo received, for up to ``max_settle_s``; photos
@@ -89,8 +99,10 @@ class SurveyExecutive:
     ``tick`` does all the work and is meant to run on one thread (see
     ``SurveyRunner``). ``on_photo`` may be called from any thread; the other
     methods are safe to call from any thread too, but wait for a running
-    tick, which includes the manager's command sends. A manager whose sync
-    send blocks for long would also delay ``progress`` and ``abort``.
+    tick, which includes the manager's command sends and placing the
+    stitcher's held photos. A manager whose sync send blocks for long would
+    also delay ``progress`` and ``abort``. An abort still takes effect at
+    once: the waiting tick sends nothing more.
 
     If gaps remain after ``max_reshoot_rounds``, the survey still ends
     COMPLETE, with ``fully_covered`` False and the gaps counted in progress.
@@ -102,7 +114,7 @@ class SurveyExecutive:
     Photos are matched to stitcher rejections by (drone_id, image_id), the
     way the stitcher names them, so a photo with no ``image_id`` never
     counts as coverage. Photos sent before ``start`` or after the end are
-    dropped.
+    dropped; one that arrives while a round is being closed keeps it open.
 
     Task IDs carry ``run_id`` (random unless given), so a rerun of the same
     survey never matches a drone still reporting a task from an earlier run.
@@ -114,6 +126,7 @@ class SurveyExecutive:
         manager: DroneManagerLike,
         stitcher_rejections: Callable[[], Iterable[Rejection]] = _no_rejections,
         stitcher_clusters: Callable[[], PhotoClusters] | None = None,
+        stitcher_place_held: PlaceHeld | None = None,
         clock: Callable[[], float] = time.monotonic,
         settle_s: float = DEFAULT_SETTLE_S,
         max_settle_s: float = DEFAULT_MAX_SETTLE_S,
@@ -135,6 +148,7 @@ class SurveyExecutive:
         self._manager = manager
         self._stitcher_rejections = stitcher_rejections
         self._stitcher_clusters = stitcher_clusters
+        self._stitcher_place_held = stitcher_place_held
         self._clock = clock
         self._settle_s = settle_s
         self._max_settle_s = max_settle_s
@@ -146,6 +160,7 @@ class SurveyExecutive:
             stall_after_s=stall_after_s,
             stall_progress_m=stall_progress_m,
             ack_deadline_s=ack_deadline_s,
+            cancelled=lambda: self._abort_requested is not None,
         )
         # Guards everything but the photo inbox, so progress() never sees a
         # half-done tick.
@@ -158,6 +173,8 @@ class SurveyExecutive:
 
         self._state = SurveyState.PLANNING
         self._abort_reason: str | None = None
+        # Set without the lock, so a tick that holds it sees the abort.
+        self._abort_requested: str | None = None
         self._round_index = 0
         self._missions_total = 0
         self._round_done_at: float | None = None
@@ -241,6 +258,9 @@ class SurveyExecutive:
                 return
             self._take_stitcher_results()
             self._dispatcher.tick()
+            if self._abort_requested is not None:
+                self._abort_locked(self._abort_requested)
+                return
             if not self._dispatcher.is_done():
                 self._round_done_at = None
                 return
@@ -251,6 +271,7 @@ class SurveyExecutive:
             if waited_s >= self._settle_s:
                 # Anything that arrived during this tick still counts.
                 self._take_stitcher_results()
+                self._place_held()
                 pending = len(self._pending_keys())
                 if pending and waited_s < self._max_settle_s:
                     return  # the stitcher is still catching up
@@ -266,11 +287,14 @@ class SurveyExecutive:
 
     def abort(self, reason: str = "operator abort") -> None:
         """
-        Stops the survey: no more commands are sent. No effect once final.
+        Stops the survey: no more commands are sent, not even by a tick that
+        is waiting on a send right now. No effect once final.
         """
 
+        if self._abort_requested is None:
+            self._abort_requested = reason
         with self._lock:
-            self._abort_locked(reason)
+            self._abort_locked(self._abort_requested)
 
     def progress(self) -> SurveyProgress:
         with self._lock:
@@ -398,6 +422,25 @@ class SurveyExecutive:
         self._take_rejections()
         self._take_clusters()
 
+    def _place_held(self) -> None:
+        """
+        Asks the stitcher to place the photos it is still holding back.
+
+        Not if one is off the survey area and a reshoot can still follow: its
+        GPS is probably wrong, and placed first it would make the stitcher
+        reject the good photos after it. Held, it is outvoted once two good
+        ones arrive, at the cost of waiting out ``max_settle_s`` each round.
+        """
+
+        assert self._coverage is not None
+        pending = self._pending_keys()
+        if self._stitcher_place_held is None or not pending:
+            return
+        last_round = self._round_index >= self._request.max_reshoot_rounds
+        if last_round or not any(self._coverage.is_off_area(key) for key in pending):
+            self._stitcher_place_held(pending)
+            self._take_stitcher_results()
+
     def _take_clusters(self) -> None:
         assert self._coverage is not None
         if self._stitcher_clusters is None:
@@ -416,14 +459,15 @@ class SurveyExecutive:
     def _finish_round(self) -> None:
         """
         The round is flown and settled: finish, or plan the next reshoot.
+        Does neither if a photo came in meanwhile; the next tick takes it in
+        and judges the round again.
         """
 
         assert self._coverage is not None and self._anchor is not None
         gaps = self._coverage.gaps(self._request.min_gap_area_m2)
         self._gaps_remaining = len(gaps)
         if not gaps:
-            self._fully_covered = True
-            self._complete()
+            self._complete(fully_covered=True)
             return
         if self._round_index >= self._request.max_reshoot_rounds:
             self._complete()
@@ -449,6 +493,9 @@ class SurveyExecutive:
             # Nothing the planner can fly: another round would plan the same.
             self._complete()
             return
+        with self._inbox_lock:
+            if self._inbox:
+                return  # it may cover a gap this reshoot would fly
         self._round_index = next_round
         self._load(routes)
         self._state = SurveyState.RESHOOTING
@@ -459,9 +506,18 @@ class SurveyExecutive:
             sum(len(route) for route in routes.values()),
         )
 
-    def _complete(self) -> None:
+    def _complete(self, fully_covered: bool = False) -> None:
+        if self._abort_requested is not None:
+            # Requested during this tick, e.g. while held photos were placed.
+            self._abort_locked(self._abort_requested)
+            return
+        # Checked and closed under one lock, so no photo slips in between.
+        with self._inbox_lock:
+            if self._inbox:
+                return
+            self._inbox_closed = True
+        self._fully_covered = fully_covered
         self._state = SurveyState.COMPLETE
-        self._close_inbox()
         logger.info(
             "survey %s complete: %.1f%% covered, %d gaps left",
             self._request.survey_id,

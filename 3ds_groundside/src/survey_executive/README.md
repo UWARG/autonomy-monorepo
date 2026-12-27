@@ -26,6 +26,7 @@ executive = SurveyExecutive(
     manager,                    # the drone state manager (#153)
     stitcher_rejections=lambda: stitcher.rejections,
     stitcher_clusters=stitcher.photo_clusters,
+    stitcher_place_held=stitcher.place_held_photos,
 )
 executive.start()               # validates, plans, starts sending setpoints
 runner = SurveyRunner(executive)
@@ -43,17 +44,21 @@ runner.stop()                   # also aborts the survey if it is still running
 - `start()` uses the drones the manager reports as connected. Bad input
   (boundary, camera, GSD, overlaps, no drones) raises before any command is
   sent, and the survey goes to `ABORTED` with the reason.
-- `manager` is anything with `get_all_drones()` and
+- `manager` is anything with `get_all_drones()`, `get_available_drones()` and
   `send_location_command_sync(...)` (`DroneManagerLike`), so the unit tests
   run on a fake fleet.
-- Feeding photos to the stitcher stays with the caller. The executive only
-  reads `stitcher.rejections` and `stitcher.photo_clusters()`, and matches
-  them to photos by `(drone_id, image_id)`, so a photo without an
+- Feeding photos to the stitcher stays with the caller. The executive reads
+  `stitcher.rejections` and `stitcher.photo_clusters()`, asks the stitcher to
+  place its held first photos once a round has settled, and matches
+  results to photos by `(drone_id, image_id)`, so a photo without an
   `image_id` never counts as coverage. Photos sent before `start()` or after the end are dropped, a
   photo sent twice counts once, and only each photo's metadata is queued.
-- `tick()` sends the drone commands while holding the executive's lock, so
+- `tick()` sends the drone commands, and has the stitcher place any held
+  photos (one or two), while holding the executive's lock, so
   `progress()` and `abort()` wait for it. Keep the manager's
-  `send_location_command_sync` from blocking for long.
+  `send_location_command_sync` from blocking for long. An abort takes effect
+  before `abort()` returns: the running tick sends nothing after the send it
+  is waiting on.
 
 ## States
 
@@ -66,8 +71,16 @@ PLANNING -> SURVEYING -> RESHOOTING -> ... -> COMPLETE
 - When every setpoint of a round is flown, the executive waits at least
   `settle_s` for late photos, and until the stitcher has placed or rejected
   every photo received, for up to `max_settle_s`. Photos still unprocessed
-  then are logged and count as gaps. It then finds the gaps larger than
+  then are logged and count as gaps. The stitcher holds its first photos
+  until a third arrives, so after `settle_s` it is asked to place them if
+  they are all that's left; a one-photo survey would otherwise time out with
+  no coverage. If one of them is off the survey area (probably bad GPS) and a
+  reshoot can still follow, they stay held until two good photos outvote it,
+  and each round until then waits out `max_settle_s`.
+  It then finds the gaps larger than
   `min_gap_area_m2`. `photos_pending` in progress shows what it waits on.
+  A photo that arrives while the gaps are being worked out keeps the round
+  open, and the next tick judges it again.
   - No gaps: `COMPLETE` with `fully_covered` true.
   - Gaps and reshoot rounds left: it plans the gaps with the orthomosaic
     planner and goes to `RESHOOTING`.
@@ -95,7 +108,9 @@ PLANNING -> SURVEYING -> RESHOOTING -> ... -> COMPLETE
 **Dispatch.** The executive keeps its own queue per drone instead of going
 through `DroneTaskScheduler`, which gives each target to the nearest free
 drone and would scramble the planned routes. A drone gets its next setpoint
-only after it reports `ARRIVED` with the previous `task_id`.
+only after it reports `ARRIVED` with the previous `task_id`, and only while
+the manager lists it in `get_available_drones()`: a drone can still report
+`IDLE` while an earlier command is on its way to it.
 `send_location_command_sync` only says whether a command was sent, so a
 command the drone never reports (for example one it turned down while
 `MOVING`) is resent unchanged every `ack_timeout_s`. A send that returns
@@ -109,9 +124,12 @@ no time limit here; that belongs in the drone manager (#153).
 - it sends no new state update for `dropout_after_s` (`DROPPED`, "lost link"),
 - it reports its setpoint for `stall_after_s` without getting
   `stall_progress_m` closer than its best distance so far, or with no
-  position (`QUARANTINED`, "stalled"), or
+  position (`QUARANTINED`, "stalled"),
 - it hasn't reported its setpoint `ack_deadline_s` after the first send, or
-  after losing it (`QUARANTINED`, "no ack").
+  after losing it (`QUARANTINED`, "no ack"), or
+- it has setpoints queued but has been busy with someone else's command for
+  `ack_deadline_s`, or for `stall_after_s` while it is `MOVING` on it
+  (`QUARANTINED`, "busy").
 
 It keeps the setpoint it was flying, since it may still be heading there
 and another drone sent to the same spot could collide with it. Its queued
@@ -119,11 +137,12 @@ setpoints are cut into one in-order chunk per remaining drone, and each
 chunk goes to the drone nearest its start. Chunks are never reversed, since
 each yaw faces the planned direction of flight.
 
-A drone rejoins only when it reports `ARRIVED` or `IDLE`; fresh telemetry
-while `MOVING` isn't enough. A quarantined drone must also report something
-other than what it was stuck on, so a drone sitting `IDLE` and ignoring
-commands stays out. Arriving on the held setpoint finishes it; otherwise it
-is resent, except when the drone stalled on it (it would likely stall again
+A drone that reports `ARRIVED` on its held setpoint finishes it and rejoins.
+Otherwise it rejoins only when it is available and reports `ARRIVED` or
+`IDLE`; fresh telemetry while `MOVING` isn't enough. A stalled or "no ack"
+drone must also report something other than what it was stuck on, so a drone
+sitting `IDLE` and ignoring commands stays out. The held setpoint is then
+resent, except when the drone stalled on it (it would likely stall again
 and hold the round open) or its round is already over (the reshoot may have
 sent another drone there). Then it is left as a gap. A reshoot round can
 still send another drone near a held setpoint: the planner doesn't know
@@ -163,10 +182,10 @@ assumed to point straight down with the image top toward the nose.
 Unit tests are in `tests/unit/survey_executive/`. They run the executive
 against a fake fleet with synthetic level photos: a nominal survey, lost and
 rejected photos reshot, photos the stitcher couldn't join reshot, waiting
-on a slow stitcher and the cap on that wait, a drone dropped partway, a stuck drone, a drone
-that ignores commands, round limits, abort from each state, and random
-dropouts over fixed seeds where every setpoint finishes exactly once or is
-still held by a drone that is down.
+on a slow stitcher and the cap on that wait, a one-photo survey, a drone
+dropped partway, a stuck drone, a drone that ignores commands, round limits,
+abort from each state, and random dropouts over fixed seeds where every
+setpoint finishes exactly once or is still held by a drone that is down.
 
 `tests/integration/test_survey_executive.py` flies whole surveys with three
 real mock drones over websockets: a nominal run, a drone killed partway, and

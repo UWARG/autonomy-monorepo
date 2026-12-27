@@ -10,11 +10,15 @@ import json
 import math
 import re
 import threading
+import time
 import weakref
 from collections.abc import Callable
+from collections.abc import Set as AbstractSet
+from dataclasses import replace
 
 import numpy as np
 import pytest
+from shapely.geometry import Polygon
 from utils.src.types import Coordinate
 
 from src.groundside_manager.groundside_manager import DroneState, MissionState
@@ -26,7 +30,7 @@ from src.survey_executive import (
     SurveyRunner,
     SurveyState,
 )
-from tests.unit.survey_executive.factories import RECTANGLE, make_request
+from tests.unit.survey_executive.factories import LAT0, LON0, RECTANGLE, make_request
 from tests.unit.survey_executive.fakes import FakeFleet
 
 SETTLE_S = 3.0
@@ -1057,3 +1061,218 @@ def test_max_settle_must_be_finite_and_at_least_settle(max_settle_s: float) -> N
         SurveyExecutive(
             make_request(), FakeFleet(), settle_s=5.0, max_settle_s=max_settle_s
         )
+
+
+def test_abort_during_a_blocked_send_stops_the_same_ticks_other_sends() -> None:
+    harness = Harness()
+    harness.executive.start()
+    send = harness.fleet.send_location_command_sync
+    aborter = threading.Thread(target=harness.executive.abort)
+
+    def abort_while_sending(*args: object) -> bool:
+        # The operator aborts from another thread while this send blocks.
+        aborter.start()
+        deadline = time.monotonic() + 5.0
+        while harness.executive._abort_requested is None:
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+        return send(*args)  # type: ignore[arg-type]
+
+    harness.fleet.send_location_command_sync = abort_while_sending  # type: ignore[method-assign]
+    harness.executive.tick()
+    aborter.join(timeout=5.0)
+
+    assert [drone_id for drone_id, _ in harness.fleet.sent] == ["drone-01"]
+    assert harness.executive.state is SurveyState.ABORTED
+    assert harness.executive.progress().abort_reason == "operator abort"
+
+
+def arrive_while_judging(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, late: Callable[[], None]
+) -> None:
+    """
+    Runs ``late`` once, after round 0's last inbox read but before the round
+    is closed.
+    """
+
+    coverage = harness.executive._coverage
+    find_gaps = coverage.gaps
+    calls: list[int] = []
+
+    def gaps(min_area_m2: float) -> list[Polygon]:
+        found = find_gaps(min_area_m2)
+        if not calls:
+            late()
+        calls.append(len(found))
+        return found
+
+    monkeypatch.setattr(coverage, "gaps", gaps)
+
+
+def test_photo_arriving_as_the_round_is_judged_prevents_a_reshoot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = Harness()
+    drop_first_photos(harness, 4)
+    harness.executive.start()
+
+    def deliver_held() -> None:
+        while harness.held:
+            harness.executive.on_photo(harness.held.pop())
+
+    arrive_while_judging(harness, monkeypatch, deliver_held)
+    harness.run()
+
+    progress = harness.executive.progress()
+    assert progress.state is SurveyState.COMPLETE
+    assert progress.round_index == 0  # nothing was reshot
+    assert progress.fully_covered
+    assert progress.photos_received == progress.missions_total
+
+
+@pytest.mark.parametrize("lost_photos", [0, 4])
+def test_photo_arriving_as_the_survey_completes_is_not_discarded(
+    monkeypatch: pytest.MonkeyPatch, lost_photos: int
+) -> None:
+    # Completing with nothing left to cover, and with the rounds used up.
+    harness = Harness(max_reshoot_rounds=0)
+    drop_first_photos(harness, lost_photos)
+    harness.executive.start()
+    target = Coordinate(RECTANGLE[0].lat, RECTANGLE[0].lon, 30.0)
+    arrive_while_judging(
+        harness,
+        monkeypatch,
+        lambda: harness.executive.on_photo(photo_at("drone-01", "late", target, 0.0)),
+    )
+    harness.run()
+
+    progress = harness.executive.progress()
+    assert progress.state is SurveyState.COMPLETE
+    assert progress.fully_covered is (lost_photos == 0)
+    assert progress.photos_received == progress.missions_total - lost_photos + 1
+
+
+def one_photo_survey(
+    place_held: bool, max_reshoot_rounds: int = 0
+) -> tuple[Harness, list[set[tuple[str, str]]]]:
+    """
+    A survey one photo covers, with a stitcher that holds that photo back
+    until ``place_held_photos`` is called.
+    """
+
+    side = 1e-4  # about 11 m x 8 m, inside one 40 m x 30 m footprint
+    small = [
+        Coordinate(LAT0 + north, LON0 + east, 0.0)
+        for north, east in ((0, 0), (0, side), (side, side), (side, 0))
+    ]
+    harness = Harness(clusters=True, boundary=small, max_reshoot_rounds=max_reshoot_rounds)
+    harness.cluster_of = lambda task_id: None
+    asked: list[set[tuple[str, str]]] = []
+
+    def place(waiting_for: AbstractSet[tuple[str, str]]) -> None:
+        asked.append(set(waiting_for))
+        harness.placed.update(dict.fromkeys(waiting_for, 0))
+
+    if place_held:
+        harness.executive._stitcher_place_held = place
+    return harness, asked
+
+
+def test_one_photo_survey_counts_the_photo_the_stitcher_held() -> None:
+    harness, asked = one_photo_survey(place_held=True)
+    harness.executive.start()
+    assert harness.executive.progress().missions_total == 1
+
+    # The usual settle, not the cap.
+    assert time_from_flown_to(harness, SurveyState.COMPLETE) <= SETTLE_S + 2.0
+
+    progress = harness.executive.progress()
+    assert progress.fully_covered
+    assert progress.percent_covered == pytest.approx(100.0)
+    assert progress.photos_pending == 0
+    assert asked == [set(harness.backlog)]
+
+
+def test_held_photos_are_not_placed_before_the_round_settles() -> None:
+    harness, asked = one_photo_survey(place_held=True)
+    harness.executive.start()
+    harness.run_until(lambda: round_flown(harness))
+    harness.step()
+    assert asked == []
+
+
+def test_drone_stuck_on_another_task_does_not_hold_the_survey_open() -> None:
+    harness = Harness()
+    harness.fleet.report("drone-02", MissionState.MOVING, "someone-elses-task")
+    harness.executive.start()
+    harness.run()
+
+    progress = harness.executive.progress()
+    assert progress.state is SurveyState.COMPLETE
+    assert progress.fully_covered
+    assert progress.missions_done == progress.missions_total
+    assert progress.drones[1].activity is DroneActivity.QUARANTINED
+    assert progress.drones[1].bench_reason == "busy"
+
+
+@pytest.mark.parametrize("max_rounds", [0, 1])
+def test_held_photo_off_the_area_is_placed_only_when_no_reshoot_is_left(
+    max_rounds: int,
+) -> None:
+    harness, asked = one_photo_survey(place_held=True, max_reshoot_rounds=max_rounds)
+    harness.keep_photo = lambda task_id: False
+    harness.executive.start()
+    harness.run_until(lambda: round_flown(harness))
+    # Its GPS is about 1.1 km out.
+    good = harness.held.pop()
+    harness.executive.on_photo(replace(good, lat=good.lat + 0.01))
+
+    for _ in range(int(SETTLE_S) + 5):
+        harness.step()
+
+    assert bool(asked) is (max_rounds == 0)
+
+
+def test_abort_while_placing_held_photos_ends_aborted() -> None:
+    harness, asked = one_photo_survey(place_held=True)
+    place = harness.executive._stitcher_place_held
+    aborter = threading.Thread(target=harness.executive.abort, args=("wind",))
+
+    def abort_while_placing(waiting_for: AbstractSet[tuple[str, str]]) -> None:
+        aborter.start()
+        deadline = time.monotonic() + 5.0
+        while harness.executive._abort_requested is None:
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+        place(waiting_for)
+
+    harness.executive._stitcher_place_held = abort_while_placing
+    harness.executive.start()
+    harness.run()
+    aborter.join(timeout=5.0)
+
+    assert asked
+    assert harness.executive.state is SurveyState.ABORTED
+    assert harness.executive.progress().abort_reason == "wind"
+
+
+@pytest.mark.parametrize(
+    ("second", "placed"),
+    [
+        ({"roll_deg": 89.0}, True),  # covers no ground, but its GPS is fine
+        ({"lat": LAT0 + 0.01}, False),  # about 1.1 km off
+    ],
+)
+def test_a_second_held_photo_blocks_placing_only_if_it_is_off_the_area(
+    second: dict[str, float], placed: bool
+) -> None:
+    harness, asked = one_photo_survey(place_held=True, max_reshoot_rounds=1)
+    harness.executive.start()
+    harness.run_until(lambda: round_flown(harness))
+    target = Coordinate(LAT0, LON0, 30.0)
+    harness.executive.on_photo(photo_at("drone-01", "second", target, 0.0, **second))
+
+    for _ in range(int(SETTLE_S) + 5):
+        harness.step()
+
+    assert bool(asked) is placed
