@@ -71,9 +71,10 @@ For each new photo:
    (`quality.py`) or the wrong size for the calibration are rejected. The
    rest are undistorted with `camera_info.yaml` (`camera.py`), which also
    gives the ground resolution at each altitude. The first 3 photos are held
-   until all 3 arrive (or the map is drawn), and any far from their median
-   GPS is rejected, so one bad first fix can't push the good photos out of
-   range. Two bad fixes among the first 3 still can.
+   until all 3 arrive (or the map is drawn, or `place_held_photos()` is
+   called because no more are coming), and any far from their median GPS is
+   rejected, so one bad first fix can't push the good photos out of range.
+   Two bad fixes among the first 3 still can.
 2. **Match.** GPS picks nearby placed photos and
    [XFeat](https://github.com/verlab/accelerated_features) finds the same
    ground points in them. XFeat is not rotation invariant, so photos are

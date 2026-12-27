@@ -4,10 +4,12 @@ hand-made poses and matches so no feature matching is involved.
 """
 
 import math
+import threading
 
 import numpy as np
 import pytest
 
+from src.image_stitcher import stitcher as stitcher_module
 from src.image_stitcher.camera import Camera
 from src.image_stitcher.geo import apply, image_axes_to_local, scale_of
 from src.image_stitcher.message import ImageMessage
@@ -253,3 +255,130 @@ def test_photo_clusters_lists_each_placed_photo_by_drone_and_image(camera):
         ("drone-02", "img_0"): 1,
         ("drone-02", "img_1"): 1,
     }
+
+
+class NoFeatures:
+    """
+    A matcher that finds nothing, so each photo gets its own cluster.
+    """
+
+    def extract(self, image, yaw_deg):
+        return None
+
+
+def held_stitcher(camera, monkeypatch, *image_ids):
+    """
+    A stitcher holding these photos, with quality checks and matching off.
+    """
+    stitcher = ImageStitcher(matcher=NoFeatures(), camera=camera)
+    monkeypatch.setattr(stitcher, "_rejection_reason", lambda message: None)
+    monkeypatch.setattr(stitcher, "_find_matches", lambda photo: {})
+    image = np.zeros((480, 640, 3), np.uint8)
+    for image_id in image_ids:
+        stitcher.add(
+            ImageMessage(
+                43.0, -80.0, ALTITUDE_M, image, 0.0, 0.0, 0.0, "drone-01", image_id
+            )
+        )
+    return stitcher
+
+
+def test_held_photos_can_be_placed_before_the_rest_arrive(camera, monkeypatch):
+    stitcher = held_stitcher(camera, monkeypatch, "img_0")
+    assert stitcher.photo_clusters() == {}
+
+    stitcher.place_held_photos({("drone-01", "img_0")})
+    assert stitcher.photo_clusters() == {("drone-01", "img_0"): 0}
+
+    stitcher.place_held_photos({("drone-01", "img_0")})  # nothing held now
+    assert stitcher.image_count == 1
+
+
+def test_held_photos_wait_for_one_still_on_its_way(camera, monkeypatch):
+    stitcher = held_stitcher(camera, monkeypatch, "img_0")
+    stitcher.place_held_photos({("drone-01", "img_0"), ("drone-01", "img_1")})
+    assert stitcher.photo_clusters() == {}
+
+
+def test_placing_held_photos_while_more_are_added_loses_none(camera, monkeypatch):
+    stitcher = held_stitcher(camera, monkeypatch)
+    image = np.zeros((480, 640, 3), np.uint8)
+    names = [f"img_{index}" for index in range(30)]
+    done = threading.Event()
+
+    def place():
+        while not done.is_set():
+            stitcher.place_held_photos()
+
+    placer = threading.Thread(target=place)
+    placer.start()
+    try:
+        for name in names:
+            stitcher.add(
+                ImageMessage(43.0, -80.0, ALTITUDE_M, image, 0.0, 0.0, 0.0, "a", name)
+            )
+    finally:
+        done.set()
+        placer.join(timeout=10.0)
+    stitcher.place_held_photos()
+    assert sorted(stitcher.photo_clusters()) == sorted(("a", name) for name in names)
+    assert stitcher.rejections == []
+
+
+def test_asking_for_held_photos_does_not_wait_for_a_stuck_photo(camera, monkeypatch):
+    stitcher = held_stitcher(camera, monkeypatch, "img_0", "img_1", "img_2")
+    placing, release = threading.Event(), threading.Event()
+
+    def get_stuck(photo):
+        placing.set()
+        release.wait(timeout=10.0)
+        return {}
+
+    monkeypatch.setattr(stitcher, "_find_matches", get_stuck)
+    image = np.zeros((480, 640, 3), np.uint8)
+    stuck = ImageMessage(43.0, -80.0, ALTITUDE_M, image, 0.0, 0.0, 0.0, "a", "stuck")
+    adder = threading.Thread(target=stitcher.add, args=(stuck,))
+    asker = threading.Thread(
+        target=stitcher.place_held_photos, args=({("a", "stuck")},), daemon=True
+    )
+    adder.start()
+    try:
+        assert placing.wait(timeout=10.0)
+        asker.start()
+        asker.join(timeout=5.0)
+        assert not asker.is_alive()
+    finally:
+        release.set()
+        adder.join(timeout=10.0)
+    assert ("a", "stuck") in stitcher.photo_clusters()
+
+
+def test_photo_checked_before_the_held_ones_are_placed_is_still_judged(
+    camera, monkeypatch
+):
+    # Another thread places the held photo, which sets the position others
+    # are judged against, right after a far-off photo passed its checks.
+    stitcher = ImageStitcher(matcher=NoFeatures(), camera=camera)
+    monkeypatch.setattr(stitcher, "_find_matches", lambda photo: {})
+    monkeypatch.setattr(stitcher_module, "rejection_reason", lambda *args: None)
+    image = np.zeros((480, 640, 3), np.uint8)
+    good = ImageMessage(43.0, -80.0, ALTITUDE_M, image, 0.0, 0.0, 0.0, "a", "good")
+    far = ImageMessage(44.0, -80.0, ALTITUDE_M, image, 0.0, 0.0, 0.0, "a", "far")
+    stitcher.add(good)
+    check = stitcher._rejection_reason
+
+    def place_after_checking(message):
+        reason = check(message)
+        placer = threading.Thread(
+            target=stitcher.place_held_photos, args=({("a", "good")},)
+        )
+        placer.start()
+        placer.join(timeout=10.0)
+        return reason
+
+    monkeypatch.setattr(stitcher, "_rejection_reason", place_after_checking)
+    stitcher.add(far)
+    stitcher.place_held_photos()
+
+    # Judged together or one after the other, the two never share a map.
+    assert ("a", "far") not in stitcher.photo_clusters()
