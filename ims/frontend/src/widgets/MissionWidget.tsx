@@ -80,7 +80,16 @@ function AbortButton({ disabled }: { disabled: boolean }) {
   );
 }
 
-export default function MissionWidget({ mission, linked }: { mission: MissionStatusState; linked: boolean }) {
+/** `readOnly` leaves out the Abort button entirely, for views that only show a recording. */
+export default function MissionWidget({
+  mission,
+  linked,
+  readOnly = false,
+}: {
+  mission: MissionStatusState;
+  linked: boolean;
+  readOnly?: boolean;
+}) {
   const { status, stale } = mission;
   const pill = statePill(mission);
   const current = stepIndex(status);
@@ -140,9 +149,11 @@ export default function MissionWidget({ mission, linked }: { mission: MissionSta
         </div>
       )}
 
-      <div className="mt-auto pt-4">
-        <AbortButton disabled={!linked || !status || finished} />
-      </div>
+      {!readOnly && (
+        <div className="mt-auto pt-4">
+          <AbortButton disabled={!linked || !status || finished} />
+        </div>
+      )}
     </section>
   );
 }
