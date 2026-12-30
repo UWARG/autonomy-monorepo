@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import ROSLIB from 'roslib';
 import { ros } from '../ros.js';
+import { useTelemetrySource } from '../telemetry/TelemetrySource';
 
 /** Engine progress messages on their way to the FCU (and any GCS) as STATUSTEXT. */
 const ENGINE_TEXT_TOPIC = 'mavros/statustext/send';
@@ -39,24 +39,19 @@ let nextId = 0;
 const CONNECTED_TEXT = 'Connected to airside rosbridge';
 const LOST_TEXT = 'rosbridge connection lost, retrying';
 
-/** Engine and flight-controller messages plus IMS's own link events, oldest first. */
+/**
+ * Engine and flight-controller messages plus IMS's own link events, oldest
+ * first. Link events describe the live rosbridge link, so they are only
+ * logged when the source is live.
+ */
 export default function useGroundLog(): LogEntry[] {
+  const source = useTelemetrySource();
   const [entries, setEntries] = useState<LogEntry[]>([]);
 
   useEffect(() => {
     const add = (entry: Omit<LogEntry, 'id' | 't'>) =>
-      setEntries((prev) => [...prev, { ...entry, id: nextId++, t: Date.now() }].slice(-LOG_MAX));
+      setEntries((prev) => [...prev, { ...entry, id: nextId++, t: source.now() }].slice(-LOG_MAX));
 
-    const engineTopic = new ROSLIB.Topic<StatusText>({
-      ros,
-      name: ENGINE_TEXT_TOPIC,
-      messageType: 'mavros_msgs/StatusText',
-    });
-    const fcuTopic = new ROSLIB.Topic<StatusText>({
-      ros,
-      name: FCU_TEXT_TOPIC,
-      messageType: 'mavros_msgs/StatusText',
-    });
     const onEngine = (msg: StatusText) =>
       add({ source: 'ENG', level: levelOf(msg.severity), text: msg.text.replace(/^ENG:\s*/, '') });
     const onFcu = (msg: StatusText) => add({ source: 'FCU', level: levelOf(msg.severity), text: msg.text });
@@ -66,23 +61,27 @@ export default function useGroundLog(): LogEntry[] {
       setEntries((prev) => {
         const last = prev.findLast((e) => e.source === 'IMS');
         if ((last?.text ?? LOST_TEXT) === text) return prev;
-        return [...prev, { id: nextId++, t: Date.now(), source: 'IMS' as const, level, text }].slice(-LOG_MAX);
+        return [...prev, { id: nextId++, t: source.now(), source: 'IMS' as const, level, text }].slice(-LOG_MAX);
       });
     const onOpen = () => addLink('INF', CONNECTED_TEXT);
     const onClose = () => addLink('WRN', LOST_TEXT);
 
-    if (ros.isConnected) onOpen();
-    engineTopic.subscribe(onEngine);
-    fcuTopic.subscribe(onFcu);
-    ros.on('connection', onOpen);
-    ros.on('close', onClose);
+    if (source.live && ros.isConnected) onOpen();
+    const unsubscribeEngine = source.subscribe<StatusText>(ENGINE_TEXT_TOPIC, 'mavros_msgs/StatusText', onEngine);
+    const unsubscribeFcu = source.subscribe<StatusText>(FCU_TEXT_TOPIC, 'mavros_msgs/StatusText', onFcu);
+    if (source.live) {
+      ros.on('connection', onOpen);
+      ros.on('close', onClose);
+    }
     return () => {
-      engineTopic.unsubscribe(onEngine);
-      fcuTopic.unsubscribe(onFcu);
-      ros.off('connection', onOpen);
-      ros.off('close', onClose);
+      unsubscribeEngine();
+      unsubscribeFcu();
+      if (source.live) {
+        ros.off('connection', onOpen);
+        ros.off('close', onClose);
+      }
     };
-  }, []);
+  }, [source]);
 
   return entries;
 }

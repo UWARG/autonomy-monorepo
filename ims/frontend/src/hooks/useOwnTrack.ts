@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
-import ROSLIB from 'roslib';
-import { ros } from '../ros.js';
 import { haversineM } from '../geo';
+import { useTelemetrySource } from '../telemetry/TelemetrySource';
 import type { PositionMessage } from '../types';
 
 const GLOBAL_POSITION_TOPIC = 'mavros/global_position/global';
@@ -35,33 +34,18 @@ export interface OwnTrack {
   trail: TrailSample[];
 }
 
-/** Own GPS fix, compass heading, relative altitude and recent trail, from airside over rosbridge. */
+/** Own GPS fix, compass heading, relative altitude and recent trail, from airside over rosbridge (or a replay source). */
 export default function useOwnTrack(): OwnTrack {
+  const source = useTelemetrySource();
   const [position, setPosition] = useState<PositionMessage>();
   const [heading, setHeading] = useState<number>();
   const [relAlt, setRelAlt] = useState<number>();
   const [trail, setTrail] = useState<TrailSample[]>([]);
 
   useEffect(() => {
-    const fixTopic = new ROSLIB.Topic<NavSatFix>({
-      ros,
-      name: GLOBAL_POSITION_TOPIC,
-      messageType: 'sensor_msgs/NavSatFix',
-    });
-    const headingTopic = new ROSLIB.Topic<{ data: number }>({
-      ros,
-      name: HEADING_TOPIC,
-      messageType: 'std_msgs/Float64',
-    });
-    const relAltTopic = new ROSLIB.Topic<{ data: number }>({
-      ros,
-      name: REL_ALT_TOPIC,
-      messageType: 'std_msgs/Float64',
-    });
-
     const onFix = (msg: NavSatFix) => {
       if (!Number.isFinite(msg.latitude) || !Number.isFinite(msg.longitude)) return;
-      const t = Date.now();
+      const t = source.now();
       setPosition({ lat: msg.latitude, lon: msg.longitude, alt: msg.altitude });
       setTrail((prev) => {
         const cutoff = t - TRAIL_WINDOW_S * 1000;
@@ -80,15 +64,15 @@ export default function useOwnTrack(): OwnTrack {
       if (Number.isFinite(msg.data)) setRelAlt(msg.data);
     };
 
-    fixTopic.subscribe(onFix);
-    headingTopic.subscribe(onHeading);
-    relAltTopic.subscribe(onRelAlt);
+    const unsubscribeFix = source.subscribe<NavSatFix>(GLOBAL_POSITION_TOPIC, 'sensor_msgs/NavSatFix', onFix);
+    const unsubscribeHeading = source.subscribe<{ data: number }>(HEADING_TOPIC, 'std_msgs/Float64', onHeading);
+    const unsubscribeRelAlt = source.subscribe<{ data: number }>(REL_ALT_TOPIC, 'std_msgs/Float64', onRelAlt);
     return () => {
-      relAltTopic.unsubscribe(onRelAlt);
-      fixTopic.unsubscribe(onFix);
-      headingTopic.unsubscribe(onHeading);
+      unsubscribeRelAlt();
+      unsubscribeFix();
+      unsubscribeHeading();
     };
-  }, []);
+  }, [source]);
 
   return { position, heading, relAlt, trail };
 }

@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
-import ROSLIB from 'roslib';
-import { ros } from '../ros.js';
+import { useTelemetrySource } from '../telemetry/TelemetrySource';
 import type { PositionMessage } from '../types';
 
 /** What the position controller is sending the FC, after obstacle avoidance. */
@@ -27,6 +26,11 @@ interface Coordinate {
   alt: number;
 }
 
+/** airside_interfaces/PositionTarget: the target plus the path to it, which is not used here. */
+interface PositionTarget {
+  target: Coordinate;
+}
+
 export interface NavigationState {
   /** Latest position setpoint; altitude is relative to home. */
   setpoint?: PositionMessage;
@@ -42,52 +46,51 @@ const isFiniteCoord = (c: PositionMessage) =>
   Number.isFinite(c.lat) && Number.isFinite(c.lon) && Number.isFinite(c.alt);
 
 export default function useNavigation(): NavigationState {
+  const source = useTelemetrySource();
   const [setpoint, setSetpoint] = useState<{ value: PositionMessage; at: number }>();
   const [target, setTarget] = useState<{ value: PositionMessage; at: number }>();
   const [waypoints, setWaypoints] = useState<PositionMessage[]>([]);
-  const [now, setNow] = useState(() => Date.now());
+  const [now, setNow] = useState(() => source.now());
 
   useEffect(() => {
-    const setpointTopic = new ROSLIB.Topic<GlobalPositionTarget>({
-      ros,
-      name: SETPOINT_TOPIC,
-      messageType: 'mavros_msgs/GlobalPositionTarget',
-    });
-    const targetTopic = new ROSLIB.Topic<Coordinate>({
-      ros,
-      name: TARGET_TOPIC,
-      messageType: 'airside_interfaces/Coordinate',
-    });
-    const waypointsTopic = new ROSLIB.Topic<{ waypoints: Coordinate[] }>({
-      ros,
-      name: WAYPOINTS_TOPIC,
-      messageType: 'airside_interfaces/WaypointList',
-    });
-
     const onSetpoint = (msg: GlobalPositionTarget) => {
       const value = { lat: msg.latitude, lon: msg.longitude, alt: msg.altitude };
-      if (isFiniteCoord(value)) setSetpoint({ value, at: Date.now() });
+      if (isFiniteCoord(value)) setSetpoint({ value, at: source.now() });
     };
-    const onTarget = (msg: Coordinate) => {
-      const value = { lat: msg.lat, lon: msg.lon, alt: msg.alt };
-      if (isFiniteCoord(value)) setTarget({ value, at: Date.now() });
+    const onTarget = (msg: PositionTarget) => {
+      const t = msg.target;
+      if (!t) return;
+      const value = { lat: t.lat, lon: t.lon, alt: t.alt };
+      if (isFiniteCoord(value)) setTarget({ value, at: source.now() });
     };
     const onWaypoints = (msg: { waypoints: Coordinate[] }) => {
       setWaypoints(msg.waypoints.map((w) => ({ lat: w.lat, lon: w.lon, alt: w.alt })).filter(isFiniteCoord));
     };
 
-    setpointTopic.subscribe(onSetpoint);
-    targetTopic.subscribe(onTarget);
-    waypointsTopic.subscribe(onWaypoints);
-    const tick = setInterval(() => setNow(Date.now()), 250);
+    const unsubscribeSetpoint = source.subscribe<GlobalPositionTarget>(
+      SETPOINT_TOPIC,
+      'mavros_msgs/GlobalPositionTarget',
+      onSetpoint,
+    );
+    const unsubscribeTarget = source.subscribe<PositionTarget>(
+      TARGET_TOPIC,
+      'airside_interfaces/PositionTarget',
+      onTarget,
+    );
+    const unsubscribeWaypoints = source.subscribe<{ waypoints: Coordinate[] }>(
+      WAYPOINTS_TOPIC,
+      'airside_interfaces/WaypointList',
+      onWaypoints,
+    );
+    const tick = setInterval(() => setNow(source.now()), 250);
 
     return () => {
       clearInterval(tick);
-      setpointTopic.unsubscribe(onSetpoint);
-      targetTopic.unsubscribe(onTarget);
-      waypointsTopic.unsubscribe(onWaypoints);
+      unsubscribeSetpoint();
+      unsubscribeTarget();
+      unsubscribeWaypoints();
     };
-  }, []);
+  }, [source]);
 
   return {
     setpoint: setpoint?.value,

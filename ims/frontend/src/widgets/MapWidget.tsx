@@ -134,24 +134,29 @@ function ViewController({
     return () => observer.disconnect();
   }, [map]);
 
-  const fit = () => {
-    if (fitPoints.length === 0) return;
+  /** Returns whether it framed anything. */
+  const fit = (): boolean => {
+    if (fitPoints.length === 0) return false;
+    // A map in a hidden tab has no size, and framing it then gives a nonsense
+    // zoom. The observer above resizes it once it shows; the next render retries.
+    const size = map.getSize();
+    if (size.x === 0 || size.y === 0) return false;
     if (fitPoints.length === 1) {
       map.setView(ll(fitPoints[0]), Math.max(map.getZoom(), 18), { animate: false });
-      return;
+      return true;
     }
     map.fitBounds(L.latLngBounds(fitPoints.map(ll)), {
       padding: [28, 28],
       maxZoom: FIT_MAX_ZOOM,
       animate: false,
     });
+    return true;
   };
 
   // Frame the scene the first time there is more than one thing on it.
   useEffect(() => {
     if (fittedOnce.current || fitPoints.length < 2) return;
-    fittedOnce.current = true;
-    fit();
+    fittedOnce.current = fit();
   });
 
   useEffect(() => {
@@ -333,7 +338,8 @@ function atOurAltitude(d: NearbyDrone, band: [number, number] | null): boolean {
 /** "+40 m" when the aircraft is above us. */
 const fmtVertical = (m: number) => `${m >= 0 ? '+' : '\u2212'}${Math.abs(Math.round(m))} m`;
 
-export default function MapWidget({ traffic }: { traffic: AeacTrafficState }) {
+/** Without `traffic` (the Replay tab has no AEAC feed) the traffic pill, button and readout are left out. */
+export default function MapWidget({ traffic }: { traffic?: AeacTrafficState }) {
   const { position, heading, relAlt, trail } = useOwnTrack();
   const { setpoint, setpointStale, target, targetStale, waypoints } = useNavigation();
   const [follow, setFollow] = useState(true);
@@ -343,9 +349,9 @@ export default function MapWidget({ traffic }: { traffic: AeacTrafficState }) {
   const currentIdx = target
     ? waypoints.findIndex((w) => haversineM(w.lat, w.lon, target.lat, target.lon) < SAME_POINT_M)
     : -1;
-  const allDrones = traffic.nearbyDrones?.drones ?? [];
+  const allDrones = traffic?.nearbyDrones?.drones ?? [];
   const drones = showTraffic ? allDrones : [];
-  const trafficStale = traffic.nearbyDronesStale;
+  const trafficStale = traffic?.nearbyDronesStale ?? false;
   const altBand: [number, number] | null =
     relAlt == null ? null : [Math.min(relAlt, target?.alt ?? relAlt), Math.max(relAlt, target?.alt ?? relAlt)];
   const conflictCount = allDrones.filter((d) => atOurAltitude(d, altBand)).length;
@@ -372,7 +378,7 @@ export default function MapWidget({ traffic }: { traffic: AeacTrafficState }) {
   // Without our own position or a course, centre on the traffic so it is still visible.
   const anchor = position ?? setpoint ?? target ?? waypoints[0] ?? allDrones[0];
 
-  const feedPill = trafficPill(traffic, allDrones.length, conflictCount);
+  const feedPill = traffic && trafficPill(traffic, allDrones.length, conflictCount);
   const navPill = !setpointStale
     ? { className: 'pill-accent', label: 'SETPOINT LIVE' }
     : !targetStale
@@ -392,7 +398,7 @@ export default function MapWidget({ traffic }: { traffic: AeacTrafficState }) {
           </span>
         </div>
         <div className="flex items-center gap-2">
-          <span className={feedPill.className}>{feedPill.label}</span>
+          {feedPill && <span className={feedPill.className}>{feedPill.label}</span>}
           <span className={navPill.className}>{navPill.label}</span>
         </div>
       </header>
@@ -544,13 +550,15 @@ export default function MapWidget({ traffic }: { traffic: AeacTrafficState }) {
             </MapContainer>
 
             <div className="absolute right-2 top-2 z-[1000] flex gap-1.5">
-              <MapButton
-                active={showTraffic}
-                onClick={() => setShowTraffic((s) => !s)}
-                title="Show AEAC traffic and keep-away zones"
-              >
-                TRAFFIC
-              </MapButton>
+              {traffic && (
+                <MapButton
+                  active={showTraffic}
+                  onClick={() => setShowTraffic((s) => !s)}
+                  title="Show AEAC traffic and keep-away zones"
+                >
+                  TRAFFIC
+                </MapButton>
+              )}
               <MapButton onClick={() => setFitKey((k) => k + 1)} title="Fit course, drone and setpoint">
                 FIT
               </MapButton>
@@ -597,20 +605,22 @@ export default function MapWidget({ traffic }: { traffic: AeacTrafficState }) {
           dim={!target}
           stale={!!target && targetStale}
         />
-        <ReadoutRow
-          color={nearest && !atOurAltitude(nearest.d, altBand) ? COLORS.trafficClear : COLORS.traffic}
-          label={nearest ? trafficName(nearest.d.name, nearest.d.id) : 'Nearest'}
-          coord={nearest?.d}
-          alt={nearest?.d.alt}
-          extra={
-            nearest
-              ? `${fmtDist(nearest.dist)} ${fmtBearing(bearingTo(nearest.d))}` +
-                (verticalOffset(nearest.d) != null ? ` ${fmtVertical(verticalOffset(nearest.d)!)}` : '')
-              : DASH
-          }
-          dim={!nearest}
-          stale={!!nearest && trafficStale}
-        />
+        {traffic && (
+          <ReadoutRow
+            color={nearest && !atOurAltitude(nearest.d, altBand) ? COLORS.trafficClear : COLORS.traffic}
+            label={nearest ? trafficName(nearest.d.name, nearest.d.id) : 'Nearest'}
+            coord={nearest?.d}
+            alt={nearest?.d.alt}
+            extra={
+              nearest
+                ? `${fmtDist(nearest.dist)} ${fmtBearing(bearingTo(nearest.d))}` +
+                  (verticalOffset(nearest.d) != null ? ` ${fmtVertical(verticalOffset(nearest.d)!)}` : '')
+                : DASH
+            }
+            dim={!nearest}
+            stale={!!nearest && trafficStale}
+          />
+        )}
       </footer>
     </section>
   );

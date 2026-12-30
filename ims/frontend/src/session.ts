@@ -3,6 +3,7 @@
 import ROSLIB from 'roslib';
 import { ros } from './ros.js';
 import { ROS_URL, isReplayableTopic } from './constants.ts';
+import { FramePlayer } from './playback.ts';
 
 /** Bump when the frame/header shape changes; old files are then rejected. */
 export const SESSION_VERSION = 1;
@@ -444,32 +445,45 @@ export async function stopRecording(reason?: string): Promise<Recording | null> 
 
 // Player
 
-const PLAY_TICK_MS = 25;
-
-let playerFrames: SessionFrame[] = [];
+let player: FramePlayer | null = null;
 let playerPubs = new Map<string, ROSLIB.Topic<unknown>>();
-let playerTimer: number | null = null;
-let playerStartWall = 0;
-let playerNext = 0;
-/** True between a pause and the play that resumes it, so resume can keep `playerNext`. */
-let playerPaused = false;
-let pubCount = 0;
-let blockedCount = 0;
 let lastPlayerEmit = 0;
 
-const elapsedMs = (): number =>
-  playerTimer == null ? snapshot.player.cursorMs : (Date.now() - playerStartWall) * snapshot.player.speed;
+// Delivery target for JSONL replay: republish under /replay. False marks the frame blocked;
+// a throw pauses playback on that frame.
+function publishFrame(frame: SessionFrame): boolean {
+  // Reject frames outside the replay allowlist, including control commands.
+  if (!isReplayableTopic(frame.topic)) return false;
+  const publisher = playerPubs.get(frame.topic);
+  if (!publisher) return false;
+  publisher.publish(frame.msg);
+  return true;
+}
 
-function pushPlayer(force = false): void {
+function releasePublishers(): void {
+  for (const publisher of playerPubs.values()) publisher.unadvertise();
+  playerPubs = new Map();
+}
+
+// Mirror the player into the snapshot; throttled only while steadily playing.
+function pushPlayer(): void {
+  if (!player) return;
+  const state = player.state;
+  if (!state.playing) releasePublishers();
   const now = Date.now();
-  if (!force && now - lastPlayerEmit < 60) return;
+  if (state.playing && snapshot.player.playing && now - lastPlayerEmit < 60) return;
   lastPlayerEmit = now;
   emit({
     player: {
       ...snapshot.player,
-      cursorMs: elapsedMs(),
-      published: pubCount,
-      blocked: blockedCount,
+      cursorMs: state.cursorMs,
+      playing: state.playing,
+      speed: state.speed,
+      published: state.delivered,
+      blocked: state.blocked,
+      error: state.failure
+        ? `Publish failed on ${state.failure.topic}: ${state.failure.error}`
+        : snapshot.player.error,
     },
   });
 }
@@ -482,11 +496,7 @@ export async function loadSessionFile(file: File): Promise<void> {
   try {
     const frames = parseSession(await file.text());
     stopPlayback();
-    playerPaused = false;
-    playerFrames = frames.frames;
-    playerNext = 0;
-    pubCount = 0;
-    blockedCount = 0;
+    player = new FramePlayer(frames.frames, publishFrame, pushPlayer);
     emit({
       player: {
         fileName: file.name,
@@ -501,6 +511,7 @@ export async function loadSessionFile(file: File): Promise<void> {
         error: null,
       },
     });
+    player.setSpeed(snapshot.player.speed);
   } catch (err) {
     emit({ player: { ...snapshot.player, error: `Could not read session: ${String(err)}` } });
   }
@@ -540,7 +551,7 @@ function parseSession(text: string): {
 }
 
 export function playSession(): void {
-  if (playerTimer != null || playerFrames.length === 0) return;
+  if (!player || player.playing || snapshot.player.totalFrames === 0) return;
   if (recStarting || recSink || recStopping) {
     emit({ player: { ...snapshot.player, error: 'Stop recording before replaying.' } });
     return;
@@ -555,103 +566,28 @@ export function playSession(): void {
       ]),
     );
   }
-
-  // Keep the next unpublished frame on resume; reseeking could skip frames
-  // that became due between the last timer tick and the pause.
-  const resuming = playerPaused;
-  playerPaused = false;
-  const cursor =
-    resuming || snapshot.player.cursorMs < snapshot.player.durationMs
-      ? snapshot.player.cursorMs
-      : 0;
-  if (!resuming) {
-    // At cursor 0 nothing has been published yet, so the frame at exactly 0 belongs.
-    playerNext = playerFrames.findIndex((frame) =>
-      cursor > 0 ? frame.t > cursor : frame.t >= cursor,
-    );
-    if (playerNext === -1) playerNext = playerFrames.length;
-    pubCount = 0;
-    blockedCount = 0;
-  }
-  playerStartWall = Date.now() - cursor / snapshot.player.speed;
-  emit({ player: { ...snapshot.player, cursorMs: cursor, playing: true, error: null } });
-  playerTimer = window.setInterval(tick, PLAY_TICK_MS);
-  tick();
-}
-
-function tick(): void {
-  const { speed, durationMs } = snapshot.player;
-  const elapsed = (Date.now() - playerStartWall) * speed;
-
-  while (playerNext < playerFrames.length && playerFrames[playerNext].t <= elapsed) {
-    const frame = playerFrames[playerNext++];
-    // Reject frames outside the replay allowlist, including control commands.
-    if (!isReplayableTopic(frame.topic)) {
-      blockedCount += 1;
-      continue;
-    }
-    const publisher = playerPubs.get(frame.topic);
-    if (!publisher) {
-      blockedCount += 1;
-      continue;
-    }
-    try {
-      publisher.publish(frame.msg);
-      pubCount += 1;
-    } catch (err) {
-      // Retry the failed frame on resume without repeating frames already published.
-      playerNext -= 1;
-      playerPaused = true;
-      emit({
-        player: {
-          ...snapshot.player,
-          cursorMs: elapsed,
-          error: `Publish failed on ${frame.topic}: ${String(err)}`,
-        },
-      });
-      stopPlayback();
-      return;
-    }
-  }
-
-  if (playerNext >= playerFrames.length && elapsed >= durationMs) {
-    stopPlayback();
-    emit({ player: { ...snapshot.player, cursorMs: durationMs } });
-    return;
-  }
-  pushPlayer();
+  emit({ player: { ...snapshot.player, error: null } });
+  player.play();
 }
 
 export function pausePlayback(): void {
-  if (playerTimer == null) return;
-  const cursor = elapsedMs();
-  stopPlayback();
-  playerPaused = true;
-  emit({ player: { ...snapshot.player, cursorMs: Math.min(cursor, snapshot.player.durationMs) } });
+  player?.pause();
 }
 
 export function stopPlayback(): void {
-  if (playerTimer != null) {
-    window.clearInterval(playerTimer);
-    playerTimer = null;
-  }
-  for (const publisher of playerPubs.values()) publisher.unadvertise();
-  playerPubs = new Map();
-  emit({ player: { ...snapshot.player, playing: false, published: pubCount, blocked: blockedCount } });
+  player?.stop();
+  releasePublishers();
+  emit({ player: { ...snapshot.player, playing: false } });
 }
 
 /** Restart playback from the beginning; no-op while stopped at zero. */
 export function rewindSession(): void {
-  stopPlayback();
-  playerPaused = false;
-  playerNext = 0;
-  pubCount = 0;
-  blockedCount = 0;
-  emit({ player: { ...snapshot.player, cursorMs: 0, published: 0, blocked: 0 } });
+  player?.rewind();
+  releasePublishers();
+  emit({ player: { ...snapshot.player, playing: false, cursorMs: 0, published: 0, blocked: 0 } });
 }
 
 export function setPlaybackSpeed(speed: number): void {
-  const cursor = playerTimer != null ? elapsedMs() : snapshot.player.cursorMs;
-  if (playerTimer != null) playerStartWall = Date.now() - cursor / speed;
-  emit({ player: { ...snapshot.player, speed, cursorMs: Math.min(cursor, snapshot.player.durationMs) } });
+  player?.setSpeed(speed);
+  emit({ player: { ...snapshot.player, speed } });
 }
